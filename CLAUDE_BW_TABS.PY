@@ -22,6 +22,21 @@ Mouse: middle click (wheel press) on a tab closes it.
        empty window closes.
        Ctrl+wheel over a pane of claude.ai (sidebar, chat, artifacts) zooms only
        that pane (pane_zoom.py).
+
+Zoom (like cmdexplorer.py: Ctrl+wheel zooms the part under the pointer, the
+size is remembered, and a small note in the lower right shows the new size):
+  - Ctrl+wheel over the tab list (or its collapsed strip): tab text and icon
+    size only, 6 to 48 pt, one point per wheel step, all windows.
+  - Ctrl+wheel over the address bar, find bar or suggestion list: their text
+    size only, 6 to 48 pt, all windows.
+  - Ctrl+wheel over a page that is not claude.ai: page zoom in steps
+    (25% to 500%), the same steps as Ctrl+= / Ctrl+-.
+  - Ctrl+wheel over a claude.ai page: per-pane zoom (pane_zoom.py), unchanged.
+  - Ctrl+= or Ctrl++ / Ctrl+- or Ctrl+_ : page zoom of the current tab, any site.
+  - Ctrl+0: resets the part under the pointer (tab list, address bar),
+    otherwise the current page.
+  Page zoom is remembered per site (host) in ui.json and applied to every tab
+  of that site; tab list and address bar sizes are remembered in ui.json too.
 Keys: Ctrl+T new tab, Ctrl+W close tab, Ctrl+L address bar,
       Ctrl+B pin / collapse tab list,
       Ctrl+Tab / Ctrl+Shift+Tab next / previous tab,
@@ -29,7 +44,7 @@ Keys: Ctrl+T new tab, Ctrl+W close tab, Ctrl+L address bar,
       Ctrl+R or F5 reload, Ctrl+Shift+R reload bypassing the cache,
       Ctrl+F find on page, Ctrl+N new window, Ctrl+Shift+T reopen closed tab,
       Alt+Left / Alt+Right back / forward, Alt+Home home page,
-      Ctrl+= / Ctrl+- / Ctrl+0 page zoom, F11 full screen,
+      Ctrl+= / Ctrl+- / Ctrl+0 zoom (see Zoom below), F11 full screen,
       Ctrl+1 to Ctrl+9 select tab (9 = last), Ctrl+PgUp / Ctrl+PgDown tabs,
       Ctrl+Shift+K font, font color and highlight colors.
 
@@ -53,8 +68,10 @@ import sys
 import time
 from urllib.parse import quote_plus
 
-from PyQt6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, QUrl
-from PyQt6.QtGui import QColor, QCursor, QIcon, QImage, QKeySequence, QPixmap, QShortcut
+from PyQt6.QtCore import QEvent, QObject, QPoint, QSize, Qt, QTimer, QUrl
+from PyQt6.QtGui import (
+    QColor, QCursor, QFont, QFontMetrics, QIcon, QImage, QKeySequence, QPixmap, QShortcut,
+)
 from PyQt6.QtWebEngineCore import (
     QWebEnginePage, QWebEngineProfile, QWebEngineScript, QWebEngineSettings,
 )
@@ -98,6 +115,17 @@ FONT_CHOICES = [
 FONT_MAP = dict(FONT_CHOICES)
 # Gap in pixels between tab rows (0 tighter, 2 looser).
 ROW_GAP_PX = 1
+
+# Zoom (Ctrl+wheel / Ctrl+= / Ctrl+- / Ctrl+0), remembered in ui.json.
+BASE_PT = 10                # default text size of the tab list and the address bar
+MIN_PT, MAX_PT = 6, 48      # same limits as cmdexplorer.py
+TAB_PT = BASE_PT            # tab list text size (all windows)
+BAR_PT = BASE_PT            # address bar, find bar and suggestion list text size
+# Page zoom steps (Edge-like); Ctrl+wheel and Ctrl+= / Ctrl+- move one step.
+ZOOM_STEPS = [0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0,
+              1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0]
+PAGE_ZOOM = {}              # site (host) -> zoom factor; 100% is not stored
+NOTE_MS = 1200              # how long the zoom note stays shown
 
 CSS = (
     "html{filter:grayscale(%s) contrast(%s) brightness(%s) !important;"
@@ -150,6 +178,50 @@ def app_qss(family):
 
 ROLE_TITLE = Qt.ItemDataRole.UserRole
 ROLE_ICON = Qt.ItemDataRole.UserRole + 1
+
+
+def clamp_pt(v):
+    try:
+        return max(MIN_PT, min(MAX_PT, int(v)))
+    except (TypeError, ValueError):
+        return BASE_PT
+
+
+def zoom_key(url):
+    """Site key for remembered page zoom: the host, else the scheme (file, about)."""
+    return (url.host() or url.scheme() or "").lower()
+
+
+def next_zoom(cur, step):
+    """Zoom factor step positions away from cur on ZOOM_STEPS (step +1 / -1 / ...)."""
+    if step > 0:
+        ups = [i for i, z in enumerate(ZOOM_STEPS) if z > cur + 0.005]
+        i = (ups[0] if ups else len(ZOOM_STEPS)) + step - 1
+    else:
+        downs = [i for i, z in enumerate(ZOOM_STEPS) if z < cur - 0.005]
+        i = (downs[-1] if downs else -1) + step + 1
+    return ZOOM_STEPS[max(0, min(len(ZOOM_STEPS) - 1, i))]
+
+
+def is_claude(url):
+    return "claude.ai" in (url.host() or "")
+
+
+class CtrlWheel(QObject):
+    """App-wide Ctrl+wheel router (like cmdexplorer.py's ctrl_zoom): the event goes
+    to the browser window under the pointer, which zooms the part under the pointer."""
+
+    def eventFilter(self, obj, event):
+        if (event.type() == QEvent.Type.Wheel
+                and event.modifiers() & Qt.KeyboardModifier.ControlModifier
+                and isinstance(obj, QWidget)):
+            win = obj.window()
+            if isinstance(win, Browser):
+                try:
+                    return win.ctrl_wheel(obj, event)
+                except RuntimeError:
+                    return False
+        return False
 
 
 def resolve(text):
@@ -435,6 +507,17 @@ class Browser(QMainWindow):
         self.suggest = QListWidget(central)
         self.suggest.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.suggest.hide()
+        # Zoom note (lower right of the page), like cmdexplorer.py's status message.
+        self.note = QLabel(central)
+        self.note.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.note.setStyleSheet("QLabel { background: #111111; color: #b0b0b0; "
+                                "border: 1px solid #333333; padding: 4px 10px; font-size: 10pt; }")
+        self.note.hide()
+        self.note_timer = QTimer(self)
+        self.note_timer.setSingleShot(True)
+        self.note_timer.timeout.connect(self.note.hide)
+        self._wheel_acc = {}        # Ctrl+wheel remainder per zoom target (touchpads send small steps)
+        self.apply_ui_sizes()
 
         self.address.returnPressed.connect(self.navigate)
         self.tabs.currentRowChanged.connect(self.on_row_changed)
@@ -460,9 +543,11 @@ class Browser(QMainWindow):
             ("Alt+Left", self.go_back),
             ("Alt+Right", self.go_forward),
             ("Alt+Home", self.go_home),
-            ("Ctrl+=", lambda: self.zoom_page(1.1)),
-            ("Ctrl+-", lambda: self.zoom_page(1 / 1.1)),
-            ("Ctrl+0", lambda: self.zoom_page(None)),
+            ("Ctrl+=", lambda: self.zoom_page(1)),
+            ("Ctrl++", lambda: self.zoom_page(1)),
+            ("Ctrl+-", lambda: self.zoom_page(-1)),
+            ("Ctrl+_", lambda: self.zoom_page(-1)),
+            ("Ctrl+0", self.reset_zoom_under_pointer),
             ("F11", self.toggle_window_fullscreen),
             ("Ctrl+PgDown", lambda: self.step_tab(1)),
             ("Ctrl+PgUp", lambda: self.step_tab(-1)),
@@ -489,6 +574,7 @@ class Browser(QMainWindow):
             self.hl_color = valid_hex(data.get("hl"))
             if data.get("font") in FONT_MAP:
                 self.font_label = data.get("font") if FONT_MAP[data.get("font")] else None
+            load_zoom_settings(data)
         except Exception:
             pass
 
@@ -497,7 +583,9 @@ class Browser(QMainWindow):
             with open(self.settings_path, "w", encoding="utf-8") as f:
                 json.dump({"pinned": self.pinned, "width": self.expanded_w,
                            "text": self.text_color, "hl": self.hl_color,
-                           "font": self.font_label}, f)
+                           "font": self.font_label,
+                           "tab_pt": TAB_PT, "bar_pt": BAR_PT,
+                           "page_zoom": PAGE_ZOOM}, f)
         except Exception:
             pass
 
@@ -535,8 +623,8 @@ class Browser(QMainWindow):
         if self.pinned:
             w, rail_w = self.expanded_w, self.expanded_w
         else:
-            rail_w = COLLAPSED_W
-            w = self.expanded_w if self.hover else COLLAPSED_W
+            rail_w = self.collapsed_w()
+            w = self.expanded_w if self.hover else rail_w
         self.rail.setFixedWidth(rail_w)
         self.tabs.setGeometry(0, y, w, h)
         self.tabs.raise_()
@@ -668,7 +756,7 @@ class Browser(QMainWindow):
         has_icon = icon is not None and not icon.isNull()
         item.setToolTip(title)
         item.setIcon(icon if has_icon else QIcon())
-        item.setSizeHint(QSize(0, self.tabs.fontMetrics().height() + ROW_GAP_PX))
+        item.setSizeHint(QSize(0, self.tab_row_h()))
         if self.narrow:
             item.setText("" if has_icon else first_letter(title))
             item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -732,9 +820,13 @@ class Browser(QMainWindow):
         page.titleChanged.connect(set_title)
         page.iconChanged.connect(set_icon)
         page.urlChanged.connect(set_url)
+        # Remembered page zoom for the site (applied again after each load,
+        # because a new page can start at 100%).
+        page.urlChanged.connect(lambda _u: self.apply_page_zoom(view))
 
         def on_loaded(_ok):
             try:
+                self.apply_page_zoom(view)
                 if getattr(view, "_color", False):
                     # A new page load brings the effect back; keep color mode.
                     view.page().runJavaScript(BW_SET_JS % "true")
@@ -925,7 +1017,7 @@ class Browser(QMainWindow):
         self.suggest.clear()
         self.suggest.addItems(self.matches)
         self.suggest.setCurrentRow(0)
-        row_h = self.suggest.fontMetrics().height() + 8
+        row_h = QFontMetrics(self.pt_font(BAR_PT)).height() + 8
         h = min(len(self.matches), 8) * row_h + 4
         self.suggest.setGeometry(self.address.x(), self.address.y() + self.address.height(),
                                  self.address.width(), h)
@@ -965,14 +1057,128 @@ class Browser(QMainWindow):
         if view is not None:
             view.load(QUrl(HOME))
 
-    def zoom_page(self, factor):
-        view = self.stack.currentWidget()
+    # ---- zoom (like cmdexplorer.py) ----
+    def pt_font(self, pt):
+        f = QFont(self.font())
+        f.setPointSize(pt)
+        return f
+
+    def tab_icon_px(self):
+        return max(12, round(16 * TAB_PT / BASE_PT))
+
+    def tab_row_h(self):
+        return max(QFontMetrics(self.pt_font(TAB_PT)).height(), self.tab_icon_px()) + ROW_GAP_PX
+
+    def collapsed_w(self):
+        return max(COLLAPSED_W, self.tab_icon_px() + 30)
+
+    def apply_ui_sizes(self):
+        """Tab list and address bar text sizes (TAB_PT, BAR_PT) for this window."""
+        self.tabs.setStyleSheet("QListWidget { font-size: %dpt; }" % TAB_PT)
+        px = self.tab_icon_px()
+        self.tabs.setIconSize(QSize(px, px))
+        self.address.setStyleSheet("QLineEdit { font-size: %dpt; }" % BAR_PT)
+        self.find.setStyleSheet("QLineEdit { font-size: %dpt; }" % BAR_PT)
+        self.suggest.setStyleSheet("QListWidget { font-size: %dpt; }" % BAR_PT)
+        self.hide_suggest()
+        self.refresh_items()
+        self.narrow = None          # re-style the items on the next layout
+        self.relayout()
+
+    def show_note(self, text):
+        """Small note in the lower right of the page area (like cmdexplorer.py's msg)."""
+        if self.fs:
+            return
+        self.note.setText(text)
+        self.note.adjustSize()
+        g = self.stack.geometry()
+        self.note.move(max(0, g.right() - self.note.width() - 12),
+                       max(0, g.bottom() - self.note.height() - 12))
+        self.note.show()
+        self.note.raise_()
+        self.note_timer.start(NOTE_MS)
+
+    def zoom_target(self, w):
+        """Which part a widget belongs to: 'tabs', 'bar', a page view, or None."""
+        while w is not None:
+            if w is self.tabs or w is self.grip:
+                return "tabs"
+            if w is self.address or w is self.find or w is self.suggest:
+                return "bar"
+            if isinstance(w, QWebEngineView):
+                return w if self.stack.indexOf(w) >= 0 else None
+            if w is self:
+                return None
+            w = w.parentWidget()
+        return None
+
+    def ctrl_wheel(self, w, event):
+        """Ctrl+wheel over this window. Returns True when the wheel is used here."""
+        target = self.zoom_target(w)
+        if target is None:
+            return False
+        if isinstance(target, QWebEngineView) and is_claude(target.url()):
+            return False            # claude.ai: per-pane zoom in the page (pane_zoom.py)
+        d = event.angleDelta()
+        delta = d.y() or d.x()
+        key = target if isinstance(target, str) else "page"
+        acc = self._wheel_acc.get(key, 0) + delta
+        self._wheel_acc = {key: acc}            # a new target starts from zero
+        steps = int(acc / 120)
+        if steps == 0:
+            return True
+        self._wheel_acc[key] = acc - steps * 120
+        if target == "tabs":
+            set_ui_pt("tab", TAB_PT + steps, self)
+        elif target == "bar":
+            set_ui_pt("bar", BAR_PT + steps, self)
+        else:
+            self.zoom_page(steps, target)
+        return True
+
+    def reset_zoom_under_pointer(self):
+        """Ctrl+0: reset the tab list or address bar under the pointer, else the page."""
+        w = QApplication.widgetAt(QCursor.pos())
+        target = self.zoom_target(w) if w is not None and w.window() is self else None
+        if target == "tabs":
+            set_ui_pt("tab", BASE_PT, self)
+        elif target == "bar":
+            set_ui_pt("bar", BASE_PT, self)
+        else:
+            self.zoom_page(0)
+
+    def apply_page_zoom(self, view):
+        """Give a tab its site's remembered page zoom."""
+        try:
+            f = PAGE_ZOOM.get(zoom_key(view.url()), 1.0)
+            if abs(view.zoomFactor() - f) > 0.001:
+                view.setZoomFactor(f)
+        except RuntimeError:
+            pass
+
+    def zoom_page(self, step, view=None):
+        """Page zoom: step > 0 in, step < 0 out, 0 back to 100%. Remembered per site
+        and applied to every open tab of that site."""
+        view = view or self.stack.currentWidget()
         if view is None:
             return
-        if factor is None:
-            view.setZoomFactor(1.0)
+        key = zoom_key(view.url())
+        f = 1.0 if step == 0 else next_zoom(view.zoomFactor(), step)
+        if f == 1.0:
+            PAGE_ZOOM.pop(key, None)
         else:
-            view.setZoomFactor(max(0.25, min(5.0, view.zoomFactor() * factor)))
+            PAGE_ZOOM[key] = f
+        view.setZoomFactor(f)
+        for win in list(WINDOWS):
+            try:
+                for i in range(win.stack.count()):
+                    other = win.stack.widget(i)
+                    if other is not view and zoom_key(other.url()) == key:
+                        win.apply_page_zoom(other)
+            except RuntimeError:
+                pass
+        self.save_settings()
+        self.show_note("page %d%%" % round(f * 100))
 
     def select_tab(self, n):
         row = self.tabs.count() - 1 if n == 9 else n - 1
@@ -1130,6 +1336,46 @@ class Browser(QMainWindow):
         self.style_item(item)
 
 
+def load_zoom_settings(data):
+    """Zoom sizes from ui.json (shared by all windows)."""
+    global TAB_PT, BAR_PT
+    TAB_PT = clamp_pt(data.get("tab_pt", TAB_PT))
+    BAR_PT = clamp_pt(data.get("bar_pt", BAR_PT))
+    pz = data.get("page_zoom")
+    if isinstance(pz, dict):
+        PAGE_ZOOM.clear()
+        for k, v in pz.items():
+            try:
+                v = float(v)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(k, str) and ZOOM_STEPS[0] <= v <= ZOOM_STEPS[-1] and v != 1.0:
+                PAGE_ZOOM[k] = v
+
+
+def set_ui_pt(which, pt, app=None):
+    """Tab list ('tab') or address bar ('bar') text size for every window, remembered."""
+    global TAB_PT, BAR_PT
+    pt = clamp_pt(pt)
+    if which == "tab":
+        if pt == TAB_PT:
+            return
+        TAB_PT = pt
+    else:
+        if pt == BAR_PT:
+            return
+        BAR_PT = pt
+    for w in list(WINDOWS):
+        try:
+            w.apply_ui_sizes()
+        except RuntimeError:
+            pass
+    target = app or (WINDOWS[0] if WINDOWS else None)
+    if target is not None:
+        target.save_settings()
+        target.show_note("%s size %d" % ("tab" if which == "tab" else "bar", pt))
+
+
 def blacken_title_bar(window):
     """Windows 11: black title bar, border and gray title text.
     Windows 10 ignores the color attributes (dark mode only, not pure black)."""
@@ -1158,6 +1404,8 @@ def main():
     global SESSION_PATH, SESSION_TIMER
     app = QApplication(sys.argv)
     app.setStyleSheet(APP_QSS)
+    wheel_router = CtrlWheel(app)       # Ctrl+wheel zoom by the part under the pointer
+    app.installEventFilter(wheel_router)
 
     data_dir = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "ClaudeBWTabs")
     os.makedirs(data_dir, exist_ok=True)
