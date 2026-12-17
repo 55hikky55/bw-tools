@@ -11,6 +11,10 @@ Tab list (like Edge vertical tabs):
   The choice and width are remembered.
 
 Mouse: middle click (wheel press) on a tab closes it.
+       Middle click on a link opens it in a new tab in the background;
+       the current tab stays shown.
+       Right click on a tab turns the black and white effect off for that tab
+       (page and tab icon in color); right click again turns it back on.
        Drag a tab out of the tab list and release it outside to open that tab
        in its own window (not possible when it is the only tab).
        Drag a tab onto another window and release it there to move it into that
@@ -21,7 +25,7 @@ Mouse: middle click (wheel press) on a tab closes it.
 Keys: Ctrl+T new tab, Ctrl+W close tab, Ctrl+L address bar,
       Ctrl+B pin / collapse tab list,
       Ctrl+Tab / Ctrl+Shift+Tab next / previous tab,
-      Ctrl+Shift+B toggle the black and white effect on the current page,
+      Ctrl+Shift+B black and white on / off for the current tab (same as right click),
       Ctrl+R or F5 reload, Ctrl+Shift+R reload bypassing the cache,
       Ctrl+F find on page, Ctrl+N new window, Ctrl+Shift+T reopen closed tab,
       Alt+Left / Alt+Right back / forward, Alt+Home home page,
@@ -123,6 +127,8 @@ INJECT_JS = """
 """ % ("true" if APPLY_TO_ALL_SITES else "false", CSS)
 
 TOGGLE_JS = "if (window.__bw) window.__bw.disabled = !window.__bw.disabled;"
+# Set the effect for one tab: off when the tab is in color mode.
+BW_SET_JS = "if (window.__bw) window.__bw.disabled = %s;"
 
 APP_QSS = """
 QMainWindow, QWidget { background: #000000; color: #9a9a9a;
@@ -162,6 +168,14 @@ def gray_icon(icon):
         return QIcon()
     img = icon.pixmap(32, 32).toImage().convertToFormat(QImage.Format.Format_Grayscale8)
     return QIcon(QPixmap.fromImage(img))
+
+
+def tab_icon(view):
+    """Tab icon: in color when the tab is in color mode, else grayscale."""
+    raw = getattr(view, "_raw_icon", None)
+    if getattr(view, "_color", False):
+        return raw if raw is not None else QIcon()
+    return gray_icon(raw)
 
 
 def valid_hex(text):
@@ -338,8 +352,10 @@ class Page(QWebEnginePage):
         self.browser.set_page_fullscreen(request.toggleOn())
 
     def createWindow(self, _type):
-        # Links that ask for a new window open as a new tab.
-        return self.browser.add_tab(None).page()
+        # Links that ask for a new window open as a new tab. A middle click
+        # (or Ctrl+click) opens it in the background: the current tab stays shown.
+        background = _type == QWebEnginePage.WebWindowType.WebBrowserBackgroundTab
+        return self.browser.add_tab(None, background=background).page()
 
 
 class Grip(QWidget):
@@ -608,6 +624,18 @@ class Browser(QMainWindow):
                     elif self.cursor_outside_list():
                         self.detach_tab(item)
             elif (obj is self.tabs.viewport()
+                  and t in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick)
+                  and event.button() == Qt.MouseButton.RightButton):
+                return True     # right press does not switch tabs
+            elif (obj is self.tabs.viewport()
+                  and t == QEvent.Type.MouseButtonRelease
+                  and event.button() == Qt.MouseButton.RightButton):
+                # Right click: color mode on / off for the tab under the cursor.
+                item = self.tabs.itemAt(event.position().toPoint())
+                if item is not None:
+                    self.toggle_tab_color(self.tabs.row(item))
+                return True
+            elif (obj is self.tabs.viewport()
                   and t == QEvent.Type.MouseButtonRelease
                   and event.button() == Qt.MouseButton.MiddleButton):
                 # Middle click (scroll wheel press) closes the tab under the cursor.
@@ -653,7 +681,7 @@ class Browser(QMainWindow):
             self.style_item(self.tabs.item(i))
 
     # ---- tabs ----
-    def add_tab(self, url):
+    def add_tab(self, url, background=False):
         view = QWebEngineView()
         page = Page(self.profile, view, self)
         view.setPage(page)
@@ -665,7 +693,8 @@ class Browser(QMainWindow):
         self.wire(view, item)
         if url:
             view.load(QUrl(url))
-        self.tabs.setCurrentRow(self.tabs.count() - 1)
+        if not background or self.tabs.currentRow() < 0:
+            self.tabs.setCurrentRow(self.tabs.count() - 1)
         self.note_change()
         return view
 
@@ -686,7 +715,8 @@ class Browser(QMainWindow):
 
         def set_icon(icon):
             try:
-                item.setData(ROLE_ICON, gray_icon(icon))
+                view._raw_icon = icon
+                item.setData(ROLE_ICON, tab_icon(view))
                 self.style_item(item)
             except RuntimeError:
                 pass
@@ -705,6 +735,9 @@ class Browser(QMainWindow):
 
         def on_loaded(_ok):
             try:
+                if getattr(view, "_color", False):
+                    # A new page load brings the effect back; keep color mode.
+                    view.page().runJavaScript(BW_SET_JS % "true")
                 self.record_visit(view)
             except RuntimeError:
                 pass
@@ -1082,9 +1115,19 @@ class Browser(QMainWindow):
         dlg.exec()
 
     def toggle_effect(self):
-        view = self.stack.currentWidget()
-        if view is not None:
-            view.page().runJavaScript(TOGGLE_JS)
+        self.toggle_tab_color(self.tabs.currentRow())
+
+    def toggle_tab_color(self, row):
+        """Color mode for one tab: black and white effect off, icon in color.
+        Called again, it returns the tab to black and white."""
+        if row < 0 or row >= self.stack.count():
+            return
+        view = self.stack.widget(row)
+        view._color = not getattr(view, "_color", False)
+        view.page().runJavaScript(BW_SET_JS % ("true" if view._color else "false"))
+        item = self.tabs.item(row)
+        item.setData(ROLE_ICON, tab_icon(view))
+        self.style_item(item)
 
 
 def blacken_title_bar(window):
