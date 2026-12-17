@@ -21,6 +21,12 @@ in a new window; drop it on another window's tab bar to move it there. A window
 that loses its last tab closes.
 Item style: right-click a tab, a folder/file in the tree or a file in the list >
 Font color / Font changes only that item.
+Collapsed tab strips (Explorer and Editor): one shared width that fits one letter of the larger
+tab font, so the first letter always shows; it follows Ctrl+wheel over either tab column.
+Ctrl+Tab / Ctrl+Shift+Tab: next / previous tab of the section under the mouse pointer (else the
+section with the keyboard focus): editor tabs in the MD editor, folder tabs in the file explorer.
+Editor tabs: the tab of the file shown in the editor uses Editor: tabs > highlight color and
+highlighted font color (expanded and collapsed). MD view code blocks have their own background.
 Colours and font (toolbar C): each text element has font color, highlighted font color,
 highlight color and background color. Explorer: text > highlight color = selected files and
 folders; Editor: text > highlight color = selected text in the editor and MD view.
@@ -316,6 +322,44 @@ def item_font(family):
         f = tkfont.Font(family=family, size=FONT_SIZE)
         _FONTS[family] = f
     return f
+
+
+_MEASURE_FONTS = {}    # (family, size) -> tkfont.Font, used only to measure the collapsed tab strips
+STRIP_GLYPHS = "WM@"   # widest letters: the strip fits any first letter
+STRIP_PAD = 2 * 8 + 2 * 2 + 4   # editor tab text padding (8 px each side), label border, 4 px spare
+
+
+def collapsed_strip_w():
+    """Width of the collapsed tab strips (Explorer and Editor share it): one letter of the larger of
+    the two tab fonts, so the whole first letter shows at any font, size or zoom."""
+    if ED is None:          # editor settings not loaded yet (start-up): use the saved defaults
+        sizes, tab = ED_DEFAULTS["sizes"], (ED_DEFAULTS["fonts"]["tab"], ED_DEFAULTS["sizes"]["tab"])
+    else:
+        sizes, tab = ED.settings["sizes"], ED.font("tab")
+    fam_x = FONT.actual("family") if FONT is not None else tab[0]
+    fonts = [(fam_x, sizes.get("xtab", 10)), tab]
+    glyph = 0
+    for fam, size in fonts:
+        f = _MEASURE_FONTS.get((fam, size))
+        if f is None:
+            f = tkfont.Font(family=fam, size=size)
+            _MEASURE_FONTS[(fam, size)] = f
+        glyph = max(glyph, max(f.measure(ch) for ch in STRIP_GLYPHS))
+    return glyph + STRIP_PAD
+
+
+def refresh_collapsed_strips():
+    """Resize both collapsed strips after a font, size or zoom change."""
+    for w in list(WINDOWS):
+        try:
+            w.side_apply()
+        except (tk.TclError, AttributeError):
+            pass
+    for ew in list(getattr(ED, "windows", [])):
+        try:
+            ew.side_apply()
+        except (tk.TclError, AttributeError):
+            pass
 
 
 def item_tag(widget, path):
@@ -2135,7 +2179,7 @@ class App(tk.Toplevel):
 
     # ---- far-left column: hamburger, nav buttons and the tab list
     def side_collapsed_w(self):
-        return TREE_FONT.measure("W") + 12
+        return collapsed_strip_w()
 
     def side_apply(self):
         """Show or hide the nav buttons and full tab names to match side_full; set the width."""
@@ -3409,6 +3453,62 @@ def side_kind_at_pointer(default):
     return default
 
 
+def _section_of(w):
+    """('editor', pane) or ('explorer', app) for the section that widget w is in, else None."""
+    if w is None:
+        return None
+    for pane in list(ED.windows):
+        if under(w, pane.win):
+            return ("editor", pane)
+    for app in WINDOWS:
+        if under(w, app):
+            return ("explorer", app)
+    return None
+
+
+def cycle_tabs(event, step):
+    """Ctrl+Tab / Ctrl+Shift+Tab: next or previous tab of the section under the mouse pointer,
+    else of the section that has the keyboard focus. Wraps around at both ends."""
+    try:
+        w = ROOT.winfo_containing(ROOT.winfo_pointerx(), ROOT.winfo_pointery())
+    except (tk.TclError, KeyError):
+        w = None
+    sec = _section_of(w)
+    if sec is None:
+        try:
+            sec = _section_of(ROOT.focus_get())
+        except (tk.TclError, KeyError):
+            sec = None
+    if sec is None:
+        sec = _section_of(getattr(event, "widget", None))
+    if sec is None:
+        return "break"
+    kind, owner = sec
+    if kind == "editor":
+        docs = owner.docs
+        if len(docs) > 1 and owner.active in docs:
+            owner.switch_to(docs[(docs.index(owner.active) + step) % len(docs)])
+    else:
+        tabs = owner.tabs
+        if len(tabs) > 1 and owner.cur in tabs:
+            owner.select_tab(tabs[(tabs.index(owner.cur) + step) % len(tabs)])
+    return "break"
+
+
+def bind_tab_cycling(root):
+    """Global Ctrl+Tab keys. The Text class binds Ctrl+Tab to move the focus; replace that too."""
+    seqs = [("<Control-Tab>", 1), ("<Control-Shift-Tab>", -1)]
+    if not NT:
+        seqs.append(("<Control-ISO_Left_Tab>", -1))   # X11 sends Shift+Tab as ISO_Left_Tab
+    for seq, step in seqs:
+        fn = (lambda e, s=step: cycle_tabs(e, s))
+        for tag in ("all", "Text", "Entry", "TEntry", "Treeview", "Listbox"):
+            try:
+                root.bind_class(tag, seq, fn)
+            except tk.TclError:
+                pass
+
+
 def toggle_side(kind):
     """Ctrl+B: pin or unpin one column. The other column keeps its own state."""
     SIDE[kind] = not SIDE[kind]
@@ -3480,6 +3580,7 @@ COLOR_LABELS = {
     "header_bg": "Header: background", "header_fg": "Header: text",
     "tab_bg": "Tab: background", "tab_fg": "Tab: text",
     "tab_active_bg": "Active tab: background", "tab_active_fg": "Active tab: text",
+    "code_bg": "MD view code blocks: background",
     "border": "Border",
     "linenum_bg": "Line numbers: background", "linenum_fg": "Line numbers: text",
 }
@@ -3492,7 +3593,8 @@ ED_DEFAULTS = {
         "menu_sel_bg": "#3a3a3a", "menu_sel_fg": "#e6e6e6",
         "header_bg": "#000000", "header_fg": "#cfcfcf",
         "tab_bg": "#000000", "tab_fg": "#8c8c8c",
-        "tab_active_bg": "#0d0d0d", "tab_active_fg": "#696969",
+        "tab_active_bg": "#808080", "tab_active_fg": "#f2f2f2",
+        "code_bg": "#0d0d0d",
         "border": "#2a2a2a",
         "scroll_bg": "#0d0d0d", "scroll_thumb": "#3a3a3a", "scroll_border": "#0d0d0d",
         "linenum_bg": "#0d0d0d", "linenum_fg": "#5c5c5c",
@@ -3531,6 +3633,12 @@ def ed_load_settings():
     return settings
 
 
+def _hex_lum(h):
+    h = h.lstrip("#")
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    return 0.299 * r + 0.587 * g + 0.114 * b
+
+
 def ed_migrate_colors(colors, saved):
     """Settings saved before rev15 have no text-selection or menu-highlight colours. Start them from
     what those widgets showed before (active-tab colours; menu text fixed gray), unless that colour
@@ -3549,6 +3657,19 @@ def ed_migrate_colors(colors, saved):
         colors["menu_sel_bg"] = old if visible else d["menu_sel_bg"]
         colors["menu_sel_fg"] = UI_TEXT if visible else d["menu_sel_fg"]
         colors["menu_fg"] = UI_TEXT       # the menu text was fixed gray before; keep its look
+    if "code_bg" not in saved:
+        # Before rev17 the MD view's code blocks borrowed the active-tab background, and the active
+        # tab's colours were almost the same as the other tabs' (no visible highlight). Keep the code
+        # look; give the active tab the highlight colours if its old ones could not be told apart.
+        old = saved.get("tab_active_bg", "#0d0d0d")
+        colors["code_bg"] = old
+        try:
+            faint = abs(_hex_lum(old) - _hex_lum(colors["tab_bg"])) < 40
+        except (ValueError, IndexError):
+            faint = True
+        if faint:
+            colors["tab_active_bg"] = d["tab_active_bg"]
+            colors["tab_active_fg"] = d["tab_active_fg"]
 
 
 def ed_save_settings(settings):
@@ -3630,6 +3751,7 @@ ROWS = [("Explorer: text", ("x", "FG"), ("x", "XSEL_FG"), ("x", "XSEL_BG"), ("x"
         ("Editor: tabs", ("e", "tab_fg"), ("e", "tab_active_fg"), ("e", "tab_active_bg"), ("e", "tab_bg"), ("e", "tab")),
         ("Editor: menu", ("e", "menu_fg"), ("e", "menu_sel_fg"), ("e", "menu_sel_bg"), ("e", "menu_bg"), ("e", "menu")),
         ("Editor: header", ("e", "header_fg"), None, None, ("e", "header_bg"), ("e", "header")),
+        ("Editor: MD view code blocks", None, None, None, ("e", "code_bg"), None),
         ("Editor: border", None, None, None, ("e", "border"), None),
         ("Editor: scrollbar background", None, None, None, ("e", "scroll_bg"), None),
         ("Editor: scrollbar thumb", None, None, None, ("e", "scroll_thumb"), None),
@@ -4612,8 +4734,7 @@ class EditorWindow:
         return SIDE["editor"]
 
     def side_collapsed_w(self):
-        fam, size = self.app.font("tab")
-        return tkfont.Font(family=fam, size=size).measure("W") + 12
+        return collapsed_strip_w()
 
     def editor_menu_items(self):
         def accel_word(on):
@@ -4754,8 +4875,8 @@ class EditorWindow:
         t.tag_configure("para", spacing1=4, spacing3=4)
         t.tag_configure("b", font=(fam, size, "bold"))
         t.tag_configure("i", font=(fam, size, "italic"))
-        t.tag_configure("code", font=(fam, size), background=c("tab_active_bg"))
-        t.tag_configure("pre", font=(fam, size), background=c("tab_active_bg"),
+        t.tag_configure("code", font=(fam, size), background=c("code_bg"))
+        t.tag_configure("pre", font=(fam, size), background=c("code_bg"),
                         lmargin1=18, lmargin2=18, spacing1=4, spacing3=4)
         t.tag_configure("tbl", font=(fam, size), foreground=c("body_fg"))
         t.tag_configure("quote", foreground=c("tab_fg"), lmargin1=22, lmargin2=22, spacing1=4, spacing3=4)
@@ -5465,6 +5586,7 @@ class EdApp:
         ed_save_settings(self.settings)
         for w in WINDOWS:
             w.paint_tabs()
+        refresh_collapsed_strips()
 
     def zoom_tabs(self, step):
         """Ctrl+wheel over either tab column: one shared tab text size for both columns."""
@@ -5584,6 +5706,7 @@ class EdApp:
             w._render_tabs()
             w.apply_wrap()
             w._md_refresh()
+        refresh_collapsed_strips()
 
     # ---- colours and font dialog (Ctrl+Shift+K, Ctrl+Shift+F, F1) ------------
     def color_dialog(self):
@@ -5631,6 +5754,7 @@ def main():
                   lambda e: ctrl_zoom(e, 1 if e.delta > 0 else -1))
     ROOT.bind_all("<Control-Button-4>", lambda e: ctrl_zoom(e, 1))
     ROOT.bind_all("<Control-Button-5>", lambda e: ctrl_zoom(e, -1))
+    bind_tab_cycling(ROOT)
     # Mouse side buttons. Tk numbering differs by platform: Windows reports XButton1/2
     # as buttons 4/5 (wheel arrives as MouseWheel); X11 reports them as 8/9.
     side = ((("<Button-4>", _side_back), ("<Button-5>", _side_forward)) if NT else
