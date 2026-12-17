@@ -11,6 +11,13 @@ Tab list (like Edge vertical tabs):
   The choice and width are remembered.
 
 Mouse: middle click (wheel press) on a tab closes it.
+       Drag a tab out of the tab list and release it outside to open that tab
+       in its own window (not possible when it is the only tab).
+       Drag a tab onto another window and release it there to move it into that
+       window. The tab keeps its page; a window's last tab moves too, and the
+       empty window closes.
+       Ctrl+wheel over a pane of claude.ai (sidebar, chat, artifacts) zooms only
+       that pane (pane_zoom.py).
 Keys: Ctrl+T new tab, Ctrl+W close tab, Ctrl+L address bar,
       Ctrl+B pin / collapse tab list,
       Ctrl+Tab / Ctrl+Shift+Tab next / previous tab,
@@ -22,6 +29,15 @@ Keys: Ctrl+T new tab, Ctrl+W close tab, Ctrl+L address bar,
       Ctrl+1 to Ctrl+9 select tab (9 = last), Ctrl+PgUp / Ctrl+PgDown tabs,
       Ctrl+Shift+K font, font color and highlight colors.
 
+Open tabs: the windows and tabs open at the last close (addresses and the
+active tab) are saved to session.json in the data folder and reopened at launch.
+
+Address bar history: every address entered and every page loaded is saved to
+history.json in the data folder. Typing in the address bar suggests matches;
+the best match is filled in inline, selected. Tab keeps it (cursor to end),
+Enter goes, Backspace removes the suggestion until the text changes again,
+Esc closes the suggestion list.
+
 UNOFFICIAL basic browser: no extensions, bookmarks or sync. It keeps its own
 login folder (ClaudeBWTabs), separate from claude_bw_browser.py, so both can
 run at the same time and each needs its own first sign-in.
@@ -30,10 +46,11 @@ import json
 import os
 import re
 import sys
+import time
 from urllib.parse import quote_plus
 
-from PyQt6.QtCore import QEvent, QSize, Qt, QTimer, QUrl
-from PyQt6.QtGui import QColor, QIcon, QImage, QKeySequence, QPixmap, QShortcut
+from PyQt6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, QUrl
+from PyQt6.QtGui import QColor, QCursor, QIcon, QImage, QKeySequence, QPixmap, QShortcut
 from PyQt6.QtWebEngineCore import (
     QWebEnginePage, QWebEngineProfile, QWebEngineScript, QWebEngineSettings,
 )
@@ -43,9 +60,12 @@ from PyQt6.QtWidgets import (
     QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QPushButton,
     QStackedWidget, QVBoxLayout, QWidget,
 )
+from pane_zoom import install_pane_zoom
 
 HOME = "https://claude.ai"
-WINDOWS = []   # extra windows (Ctrl+N) are kept here so they are not garbage collected
+WINDOWS = []   # all windows (main and Ctrl+N or dragged-out) are kept here so they are not garbage collected
+SESSION_PATH = None   # session.json: open windows and tabs, reopened at launch
+SESSION_TIMER = None  # saves the session a moment after each change
 SIZE = (1200, 800)
 SEARCH = "https://www.google.com/search?q="
 
@@ -188,6 +208,80 @@ def _enum_set(enum_cls, names):
     return {getattr(enum_cls, n) for n in names if hasattr(enum_cls, n)}
 
 
+def write_session():
+    """Save the tabs of every visible window (a window closed by the user is not visible)."""
+    if SESSION_PATH is None:
+        return
+    states = [w.snapshot() for w in WINDOWS if w.isVisible()]
+    states = [s for s in states if s["tabs"]]
+    if not states:
+        return
+    try:
+        with open(SESSION_PATH, "w", encoding="utf-8") as f:
+            json.dump(states, f)
+    except Exception:
+        pass
+
+
+def load_session(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return [s for s in data if isinstance(s, dict) and s.get("tabs")]
+    except Exception:
+        return []
+
+
+class History:
+    """Visited addresses and typed searches, saved as a JSON list in history.json."""
+    MAX = 2000
+
+    def __init__(self, path):
+        self.path = path
+        self.items = {}     # lower-case text -> [text, count, last time]
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                for e in json.load(f):
+                    self.items[e["text"].lower()] = [e["text"], int(e["count"]), float(e["last"])]
+        except Exception:
+            pass
+
+    def add(self, text):
+        text = re.sub(r"^https?://", "", (text or "").strip())
+        if not text or len(text) > 300:
+            return
+        key = text.lower()
+        entry = self.items.get(key)
+        if entry:
+            entry[0], entry[1], entry[2] = text, entry[1] + 1, time.time()
+        else:
+            self.items[key] = [text, 1, time.time()]
+        if len(self.items) > self.MAX:
+            for k in sorted(self.items, key=lambda k: self.items[k][2])[:len(self.items) - self.MAX]:
+                del self.items[k]
+        self.save()
+
+    def save(self):
+        try:
+            data = [{"text": t, "count": c, "last": l} for t, c, l in self.items.values()]
+            with open(self.path, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+        except Exception:
+            pass
+
+    def search(self, query, limit=8):
+        """Entries containing the query; prefix matches first, then most visited, then newest."""
+        q = re.sub(r"^https?://", "", query.strip().lower())
+        if not q:
+            return []
+        hits = []
+        for key, (text, count, last) in self.items.items():
+            if q in key:
+                hits.append(((0 if key.startswith(q) else 1, -count, -last), text))
+        hits.sort()
+        return [text for _, text in hits[:limit]]
+
+
 class Page(QWebEnginePage):
     # Permissions a page may use without a prompt: microphone and camera (voice
     # mode, dictation), clipboard and notifications. Everything else is denied.
@@ -266,10 +360,13 @@ class Grip(QWidget):
 
 
 class Browser(QMainWindow):
-    def __init__(self, profile, settings_path):
+    def __init__(self, profile, settings_path, history, start=True):
         super().__init__()
         self.profile = profile
         self.settings_path = settings_path
+        self.history = history
+        self._suppressed = None     # typed text after a Backspace removed the suggestion
+        self.matches = []           # history suggestions for the current address text
         self.pinned = DEFAULT_PINNED
         self.expanded_w = DEFAULT_W
         self.hover = False
@@ -278,6 +375,7 @@ class Browser(QMainWindow):
         self.text_color = None      # font color override (None: site default)
         self.hl_color = None        # selection / highlight color override
         self.font_label = None      # font choice name (None: default monospace)
+        self._press_item = None     # tab item under a left press (drag out)
         self._closed = []
         self.closed_urls = []
         self.load_settings()
@@ -317,9 +415,16 @@ class Browser(QMainWindow):
         self.tabs.installEventFilter(self)
         self.tabs.viewport().installEventFilter(self)
         self.grip = Grip(self)
+        # Suggestion list under the address bar; it never takes keyboard focus.
+        self.suggest = QListWidget(central)
+        self.suggest.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.suggest.hide()
 
         self.address.returnPressed.connect(self.navigate)
         self.tabs.currentRowChanged.connect(self.on_row_changed)
+        self.address.textEdited.connect(self.on_text_edited)
+        self.address.installEventFilter(self)
+        self.suggest.itemClicked.connect(self.on_suggest_clicked)
 
         for keys, fn in (
             ("Ctrl+T", self.new_blank_tab),
@@ -353,7 +458,8 @@ class Browser(QMainWindow):
         QShortcut(QKeySequence("Escape"), self.find, activated=self.close_find)
 
         self.install_colors_script()
-        self.add_tab(HOME)
+        if start:
+            self.add_tab(HOME)
         QTimer.singleShot(0, self.relayout)
 
     # ---- settings ----
@@ -426,6 +532,30 @@ class Browser(QMainWindow):
             self.narrow = narrow
             self.refresh_items()
 
+    def snapshot(self):
+        """Restorable state of this window: tab addresses and the active tab's position."""
+        tabs, active = [], 0
+        for i in range(self.stack.count()):
+            url = self.stack.widget(i).url().toString()
+            if not url or url == "about:blank":
+                continue
+            if i == self.tabs.currentRow():
+                active = len(tabs)
+            tabs.append(url)
+        return {"tabs": tabs, "active": active}
+
+    def note_change(self):
+        if SESSION_TIMER is not None:
+            SESSION_TIMER.start(800)
+
+    def closeEvent(self, event):
+        others = [w for w in WINDOWS if w is not self and w.isVisible()]
+        if others:
+            self.note_change()      # this window drops out of the saved session
+        else:
+            write_session()         # last window: save while it is still visible
+        super().closeEvent(event)
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.relayout()
@@ -441,6 +571,12 @@ class Browser(QMainWindow):
         self.save_settings()
 
     def eventFilter(self, obj, event):
+        if obj is self.address:
+            if event.type() == QEvent.Type.KeyPress and self.address_key(event):
+                return True
+            if event.type() == QEvent.Type.FocusOut:
+                self.hide_suggest()
+            return super().eventFilter(obj, event)
         if obj is self.tabs or obj is self.tabs.viewport():
             t = event.type()
             if t == QEvent.Type.Enter and not self.pinned:
@@ -448,6 +584,29 @@ class Browser(QMainWindow):
                 self.relayout()
             elif t == QEvent.Type.Leave and not self.pinned:
                 QTimer.singleShot(200, self.unhover)
+            elif (obj is self.tabs.viewport()
+                  and t == QEvent.Type.MouseButtonPress
+                  and event.button() == Qt.MouseButton.LeftButton):
+                self._press_item = self.tabs.itemAt(event.position().toPoint())
+            elif (obj is self.tabs.viewport()
+                  and t == QEvent.Type.MouseButtonRelease
+                  and event.button() == Qt.MouseButton.LeftButton):
+                # Released outside the tab list after a press on a tab: pop it out.
+                item, self._press_item = self._press_item, None
+                if item is not None and not self.cursor_outside_list():
+                    # Released inside the tab list: reorder (drop on another tab).
+                    drop = self.tabs.itemAt(event.position().toPoint())
+                    if drop is None:
+                        drop_row = self.tabs.count() - 1
+                    else:
+                        drop_row = self.tabs.row(drop)
+                    self.move_row(self.tabs.row(item), drop_row)
+                elif item is not None:
+                    target = self.window_under_cursor()
+                    if target is not None:
+                        self.move_tab_to(item, target)
+                    elif self.cursor_outside_list():
+                        self.detach_tab(item)
             elif (obj is self.tabs.viewport()
                   and t == QEvent.Type.MouseButtonRelease
                   and event.button() == Qt.MouseButton.MiddleButton):
@@ -462,6 +621,17 @@ class Browser(QMainWindow):
         if self.hover and not self.tabs.underMouse():
             self.hover = False
             self.relayout()
+
+    def cursor_outside_list(self):
+        return not self.tabs.rect().contains(self.tabs.mapFromGlobal(QCursor.pos()))
+
+    def window_under_cursor(self):
+        """Another visible browser window under the cursor, or None."""
+        pos = QCursor.pos()
+        for w in WINDOWS:
+            if w is not self and w.isVisible() and not w.fs and w.frameGeometry().contains(pos):
+                return w
+        return None
 
     # ---- tab items ----
     def style_item(self, item):
@@ -492,6 +662,16 @@ class Browser(QMainWindow):
         self.tabs.addItem(item)
         self.style_item(item)
         self.stack.addWidget(view)
+        self.wire(view, item)
+        if url:
+            view.load(QUrl(url))
+        self.tabs.setCurrentRow(self.tabs.count() - 1)
+        self.note_change()
+        return view
+
+    def wire(self, view, item):
+        """Connect a page's title, icon and URL to this window's tab item."""
+        page = view.page()
 
         # Callbacks can fire while a closed tab is being destroyed; the item or
         # view may already be gone then. Swallow that instead of crashing.
@@ -512,6 +692,7 @@ class Browser(QMainWindow):
                 pass
 
         def set_url(u):
+            self.note_change()
             try:
                 if self.stack.currentWidget() is view and not self.address.hasFocus():
                     self.address.setText(u.toString())
@@ -521,10 +702,92 @@ class Browser(QMainWindow):
         page.titleChanged.connect(set_title)
         page.iconChanged.connect(set_icon)
         page.urlChanged.connect(set_url)
-        if url:
-            view.load(QUrl(url))
+
+        def on_loaded(_ok):
+            try:
+                self.record_visit(view)
+            except RuntimeError:
+                pass
+
+        view.loadFinished.connect(on_loaded)
+
+    def move_row(self, src, dst):
+        """Reorder: move the tab at row src to row dst. The page is not reloaded."""
+        n = self.tabs.count()
+        if src == dst or not (0 <= src < n) or not (0 <= dst < n):
+            return
+        view = self.stack.widget(src)
+        self.tabs.blockSignals(True)
+        item = self.tabs.takeItem(src)
+        self.tabs.insertItem(dst, item)
+        self.stack.removeWidget(view)
+        self.stack.insertWidget(dst, view)
+        self.tabs.setCurrentRow(dst)
+        self.tabs.blockSignals(False)
+        self.on_row_changed(dst)
+        self.note_change()
+
+    def take_tab(self, item):
+        """Remove a tab from this window without closing its page.
+        Returns (view, title, icon), or (None, None, None) if the tab is not here."""
+        row = self.tabs.row(item)
+        if row < 0:
+            return None, None, None
+        view = self.stack.widget(row)
+        page = view.page()
+        # Stop this window's callbacks from reaching the moved page.
+        for sig in (page.titleChanged, page.iconChanged, page.urlChanged, view.loadFinished):
+            try:
+                sig.disconnect()
+            except (TypeError, RuntimeError):
+                pass
+        title, icon = item.data(ROLE_TITLE), item.data(ROLE_ICON)
+        self.stack.removeWidget(view)
+        taken = self.tabs.takeItem(row)
+        self._closed.append(taken)   # keep the item alive until the next close
+        del self._closed[:-1]
+        return view, title, icon
+
+    def detach_tab(self, item):
+        """Move a tab into a new window. The web view is re-parented, not reloaded."""
+        if self.tabs.count() < 2:
+            return
+        view, title, icon = self.take_tab(item)
+        if view is None:
+            return
+        win = Browser(self.profile, self.settings_path, self.history, start=False)
+        WINDOWS.append(win)
+        win.adopt_tab(view, view.page(), title, icon)
+        win.move(QCursor.pos() - QPoint(80, 16))
+        win.show()
+        blacken_title_bar(win)
+        self.note_change()
+
+    def move_tab_to(self, item, target):
+        """Move a tab into another window's tab list. The page is not reloaded.
+        When it was this window's last tab, this window closes."""
+        view, title, icon = self.take_tab(item)
+        if view is None:
+            return
+        target.adopt_tab(view, view.page(), title, icon)
+        target.raise_()
+        target.activateWindow()
+        if self.tabs.count() == 0:
+            self.close()
+        self.note_change()
+
+    def adopt_tab(self, view, page, title, icon):
+        """Take over a tab moved from another window."""
+        page.browser = self     # so links and fullscreen requests reach this window
+        item = QListWidgetItem()
+        item.setData(ROLE_TITLE, title or "New tab")
+        item.setData(ROLE_ICON, icon)
+        self.tabs.addItem(item)
+        self.style_item(item)
+        self.stack.addWidget(view)
+        self.wire(view, item)
         self.tabs.setCurrentRow(self.tabs.count() - 1)
-        return view
+        view.show()
 
     def new_blank_tab(self):
         self.add_tab(None)
@@ -562,6 +825,7 @@ class Browser(QMainWindow):
         view.deleteLater()
         self._closed.append(item)   # keep the item alive until the next close
         del self._closed[:-1]
+        self.note_change()
         if self.tabs.count() == 0:
             self.add_tab(HOME)
 
@@ -577,13 +841,77 @@ class Browser(QMainWindow):
         view = self.stack.widget(row)
         self.address.setText(view.url().toString())
         self.setWindowTitle(view.title() or "Claude (B&W)")
+        self.note_change()
 
     # ---- address bar ----
     def navigate(self):
         view = self.stack.currentWidget()
-        if view is not None and self.address.text().strip():
-            view.load(resolve(self.address.text()))
+        text = self.address.text().strip()
+        if view is not None and text:
+            self.history.add(text)
+            self.hide_suggest()
+            self._suppressed = None
+            view.load(resolve(text))
             view.setFocus()
+
+    def on_suggest_clicked(self, item):
+        self.address.setText(item.text())
+        self.navigate()
+
+    def address_key(self, event):
+        """Key handling for the address bar. Returns True when the key is used up."""
+        key = event.key()
+        if key == Qt.Key.Key_Tab.value and self.address.hasSelectedText():
+            # Keep the inline suggestion and move the cursor to its end.
+            self.address.deselect()
+            self.address.setCursorPosition(len(self.address.text()))
+            self.hide_suggest()
+            return True
+        if key == Qt.Key.Key_Backspace.value and self.address.hasSelectedText():
+            # Backspace removes the inline suggestion; no new one until the text changes.
+            self._suppressed = self.address.text()[:self.address.selectionStart()]
+            return False
+        if key == Qt.Key.Key_Escape.value and self.suggest.isVisible():
+            self.hide_suggest()
+            return True
+        return False
+
+    def on_text_edited(self, text):
+        if self._suppressed is not None and text == self._suppressed:
+            self.show_matches(text, inline=False)
+            return
+        self._suppressed = None
+        self.show_matches(text, inline=True)
+
+    def show_matches(self, text, inline):
+        q = text.strip()
+        self.matches = self.history.search(q) if q else []
+        if not self.matches:
+            self.hide_suggest()
+            return
+        self.suggest.clear()
+        self.suggest.addItems(self.matches)
+        self.suggest.setCurrentRow(0)
+        row_h = self.suggest.fontMetrics().height() + 8
+        h = min(len(self.matches), 8) * row_h + 4
+        self.suggest.setGeometry(self.address.x(), self.address.y() + self.address.height(),
+                                 self.address.width(), h)
+        self.suggest.show()
+        self.suggest.raise_()
+        top = self.matches[0]
+        if inline and not text.lower().startswith(("http://", "https://")) \
+                and top.lower().startswith(text.lower()) and len(top) > len(text):
+            self.address.setText(top)
+            self.address.setSelection(len(text), len(top) - len(text))
+
+    def hide_suggest(self):
+        self.suggest.hide()
+        self.matches = []
+
+    def record_visit(self, view):
+        url = view.url().toString()
+        if url.startswith(("http://", "https://")) and not url.startswith(SEARCH):
+            self.history.add(url)
 
     def focus_address(self):
         self.address.setFocus()
@@ -631,7 +959,7 @@ class Browser(QMainWindow):
             self.showFullScreen()
 
     def new_window(self):
-        w = Browser(self.profile, self.settings_path)
+        w = Browser(self.profile, self.settings_path, self.history)
         WINDOWS.append(w)
         w.show()
         blacken_title_bar(w)
@@ -784,6 +1112,7 @@ def blacken_title_bar(window):
 
 
 def main():
+    global SESSION_PATH, SESSION_TIMER
     app = QApplication(sys.argv)
     app.setStyleSheet(APP_QSS)
 
@@ -814,12 +1143,36 @@ def main():
     script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
     script.setRunsOnSubFrames(False)
     profile.scripts().insert(script)
+    install_pane_zoom(profile)
 
-    window = Browser(profile, os.path.join(data_dir, "ui.json"))
+    history = History(os.path.join(data_dir, "history.json"))
+    window = Browser(profile, os.path.join(data_dir, "ui.json"), history, start=False)
+    WINDOWS.append(window)
+    SESSION_PATH = os.path.join(data_dir, "session.json")
+    SESSION_TIMER = QTimer(app)
+    SESSION_TIMER.setSingleShot(True)
+    SESSION_TIMER.timeout.connect(write_session)
+
+    # Reopen the windows and tabs that were open at the last close; else start at home.
+    restored = load_session(SESSION_PATH)
+    if restored:
+        for i, state in enumerate(restored):
+            win = window
+            if i:
+                win = Browser(profile, os.path.join(data_dir, "ui.json"), history, start=False)
+                WINDOWS.append(win)
+            for url in state["tabs"]:
+                win.add_tab(url)
+            if 0 <= state.get("active", 0) < win.tabs.count():
+                win.tabs.setCurrentRow(state.get("active", 0))
+    else:
+        window.add_tab(HOME)
+
     window.apply_app_font()
     profile.downloadRequested.connect(window.on_download)
-    window.show()
-    blacken_title_bar(window)
+    for win in list(WINDOWS):
+        win.show()
+        blacken_title_bar(win)
     sys.exit(app.exec())
 
 
