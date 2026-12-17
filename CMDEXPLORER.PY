@@ -21,6 +21,9 @@ in a new window; drop it on another window's tab bar to move it there. A window
 that loses its last tab closes.
 Item style: right-click a tab, a folder/file in the tree or a file in the list >
 Font color / Font changes only that item.
+Colours and font (toolbar C): each text element has font color, highlighted font color,
+highlight color and background color. Explorer: text > highlight color = selected files and
+folders; Editor: text > highlight color = selected text in the editor and MD view.
 """
 import hashlib
 import json
@@ -60,7 +63,10 @@ SCROLL_BD = "#3a3a3a"                 # explorer scroll bar thumb colour; set in
 SCROLL_BG = "#000000"                 # explorer scroll bar background
 SCROLL_EDGE = "#000000"               # explorer scroll bar border
 ADDR_FG = "#888888"               # address bar text
-SEL, SELTXT = "#808080", "#f2f2f2"   # highlighted row / tab: regular gray box, very light text
+SEL, SELTXT = "#808080", "#f2f2f2"   # explorer menus: highlighted item (gray box, very light text)
+XSEL_BG, XSEL_FG = "#808080", "#f2f2f2"   # file view: selected files and folders (Explorer: text)
+TSEL_BG, TSEL_FG = "#808080", "#f2f2f2"   # folder pane: selected folder (Explorer: folder pane)
+MENU_FG = "#c8c8c8"                       # explorer menus: item text (Explorer: menus)
 TAB_BG, TAB_FG = BG, FG             # tab labels
 ACT_BG, ACT_FG = SEL, SELTXT        # active tab
 TREE_FG = FG                        # folder pane text (per-folder colours override it)
@@ -127,6 +133,7 @@ def text_on(hexc):
 
 def load_colors():
     global FG, BG, SEL, SELTXT, TAB_BG, TAB_FG, ACT_BG, ACT_FG, TREE_FG, FONT_SIZE, FONT_NAME, VISIBLE_COLS, TREE_SIZE, DATE_SCALE, SCROLL_BD, SCROLL_BG, SCROLL_EDGE, SPLIT_BG
+    global XSEL_BG, XSEL_FG, TSEL_BG, TSEL_FG, MENU_FG
     SELTXT = text_on(SEL)
     try:
         with open(COLOR_FILE, "r", encoding="utf-8") as f:
@@ -144,6 +151,18 @@ def load_colors():
         SCROLL_BG = valid_hex(d.get("scroll_bg")) or SCROLL_BG
         SCROLL_EDGE = valid_hex(d.get("scroll_edge")) or SCROLL_EDGE
         SPLIT_BG = valid_hex(d.get("split_bg")) or SPLIT_BG
+        MENU_FG = valid_hex(d.get("menu_fg")) or FG
+        if SEL.lower() == BG.lower():          # a highlight equal to the background is invisible
+            SEL = EXPLORER_DEFAULTS["SEL"]
+            SELTXT = EXPLORER_DEFAULTS["SELTXT"]
+        # selection highlights (rev15): a file saved before rev15 has none; start from the old shared
+        # highlight, unless it matches the background (that made the selection invisible)
+        old_bg = SEL if SEL.lower() != BG.lower() else EXPLORER_DEFAULTS["SEL"]
+        old_fg = SELTXT if old_bg == SEL else text_on(old_bg)
+        XSEL_BG = valid_hex(d.get("xsel_bg")) or old_bg
+        XSEL_FG = valid_hex(d.get("xsel_fg")) or old_fg
+        TSEL_BG = valid_hex(d.get("tsel_bg")) or old_bg
+        TSEL_FG = valid_hex(d.get("tsel_fg")) or old_fg
         FONT_SIZE = max(6, min(48, int(d.get("size", FONT_SIZE))))
         TREE_SIZE = max(6, min(48, int(d.get("tree_size", TREE_SIZE))))
         DATE_SCALE = max(0.10, min(2.0, float(d.get("date_scale", DATE_SCALE))))
@@ -164,7 +183,9 @@ def save_colors():
                        "tab_bg": TAB_BG, "tab_fg": TAB_FG, "act_bg": ACT_BG, "act_fg": ACT_FG, "tree_fg": TREE_FG,
                        "size": FONT_SIZE, "tree_size": TREE_SIZE, "font": FONT_NAME, "cols": VISIBLE_COLS,
                        "date_scale": DATE_SCALE, "scroll_bd": SCROLL_BD,
-                       "scroll_bg": SCROLL_BG, "scroll_edge": SCROLL_EDGE, "split_bg": SPLIT_BG}, f)
+                       "scroll_bg": SCROLL_BG, "scroll_edge": SCROLL_EDGE, "split_bg": SPLIT_BG,
+                       "xsel_bg": XSEL_BG, "xsel_fg": XSEL_FG, "tsel_bg": TSEL_BG, "tsel_fg": TSEL_FG,
+                       "menu_fg": MENU_FG}, f)
     except Exception:  # noqa: BLE001
         pass
 
@@ -313,6 +334,35 @@ def item_tag(widget, path):
     tag = "s" + hashlib.md5(key.encode("utf-8", "replace")).hexdigest()[:12]
     widget.tag_configure(tag, **kw)
     return (tag,)
+
+
+def sel_tag(widget, path, fg, bg):
+    """Treeview tag for a selected row: highlighted font colour and highlight colour, item font kept."""
+    st = ITEM_STYLE.get(norm(path)) if path else None
+    fam = st.get("font") if st else None
+    name = "xsel_" + (hashlib.md5(fam.encode("utf-8", "replace")).hexdigest()[:8] if fam else "plain")
+    kw = {"foreground": fg, "background": bg}
+    if fam:
+        kw["font"] = item_font(fam)
+    widget.tag_configure(name, **kw)
+    return (name,)
+
+
+def paint_selection(widget, painted, path_of, fg, bg, full=False):
+    """Paint the selected rows of a Treeview through a row tag, so the highlight shows whatever the
+    Tk version does with the style's selected state. painted: iids that carry the tag now."""
+    try:
+        now = set(widget.selection())
+    except tk.TclError:
+        return
+    for iid in painted - now:
+        if widget.exists(iid):
+            p = path_of(iid)
+            widget.item(iid, tags=item_tag(widget, p) if p else ())
+    for iid in (now if full else now - painted):
+        widget.item(iid, tags=sel_tag(widget, path_of(iid), fg, bg))
+    painted.clear()
+    painted.update(now)
 
 
 def app_of(w):
@@ -581,6 +631,7 @@ class Tab:
         self.label = None
         self.last_click = ("", 0.0)     # (item, time) of the previous press, for slow-click rename
         self.rename_on_release = False
+        self.painted = set()            # rows that carry the selection tag
 
         self.frame = tk.Frame(app.body, bg=BG)   # not packed until the tab is selected
         self.lv = ttk.Treeview(self.frame, columns=self.COLS, show="headings", selectmode="extended")
@@ -606,7 +657,7 @@ class Tab:
         lv.bind("<ButtonPress-1>", self.on_press)
         lv.bind("<B1-Motion>", self.on_motion)
         lv.bind("<ButtonRelease-1>", self.on_release)
-        lv.bind("<<TreeviewSelect>>", lambda e: self.app.on_selection(self))
+        lv.bind("<<TreeviewSelect>>", lambda e: (self.paint_sel(), self.app.on_selection(self)))
         lv.bind("<Key>", self.on_key)
         lv.bind("<Escape>", lambda e: self.clear_filter())
         lv.bind("<Shift-MouseWheel>", lambda e: (lv.xview_scroll(-1 if e.delta > 0 else 1, "units"), "break")[1])
@@ -615,6 +666,17 @@ class Tab:
             lv.dnd_bind("<<DragInitCmd>>", self.drag_init)
 
     # ---- data
+    def path_of(self, iid):
+        try:
+            i = int(iid)
+        except ValueError:
+            return ""
+        return self.view[i].path if i < len(self.view) else ""
+
+    def paint_sel(self, full=False):
+        """Selected files and folders: Explorer: text highlighted font colour on highlight colour."""
+        paint_selection(self.lv, self.painted, self.path_of, XSEL_FG, XSEL_BG, full)
+
     def selected(self):
         out = []
         for i in self.lv.selection():
@@ -679,6 +741,7 @@ class Tab:
         kids = self.lv.get_children()
         if kids:
             self.lv.delete(*kids)
+        self.painted = set()
         pick = []
         for i, e in enumerate(self.view):
             st = e.size_text if e.size_text is not None else ("" if e.is_dir else fmt_size(e.size))
@@ -688,6 +751,7 @@ class Tab:
                 pick.append(str(i))
         if pick:
             self.lv.selection_set(pick)
+        self.paint_sel()
         if pick and (had_pending or not keep):
             self.lv.see(pick[0])
         elif keep:
@@ -974,7 +1038,7 @@ def style_all():
     TREE_FONT.configure(family=FONT.actual("family"))
     st.configure("Tree.Treeview", background=BG, fieldbackground=BG, foreground=TREE_FG, borderwidth=0,
                  rowheight=TREE_FONT.metrics("linespace") + ROW_EXTRA, font=TREE_FONT)
-    st.map("Tree.Treeview", background=[("selected", SEL)], foreground=[("selected", SELTXT)])
+    st.map("Tree.Treeview", background=[("selected", TSEL_BG)], foreground=[("selected", TSEL_FG)])
     st.configure("TCombobox", fieldbackground=BG, background=BG, foreground=FG, arrowcolor=FG,
                  bordercolor=BG, lightcolor=BG, darkcolor=BG, selectbackground=BG, selectforeground=FG)
     st.map("TCombobox", fieldbackground=[("readonly", BG)], foreground=[("readonly", FG)],
@@ -983,7 +1047,7 @@ def style_all():
                  bordercolor=BG, lightcolor=BG, darkcolor=BG, troughcolor=BG, focuscolor=BG)
     st.configure("Treeview", background=BG, fieldbackground=BG, foreground=FG, borderwidth=0,
                  rowheight=FONT.metrics("linespace") + ROW_EXTRA, font=FONT)
-    st.map("Treeview", background=[("selected", SEL)], foreground=[("selected", SELTXT)])
+    st.map("Treeview", background=[("selected", XSEL_BG)], foreground=[("selected", XSEL_FG)])
     st.configure("Treeview.Heading", background=BG, foreground=FG, relief="flat", borderwidth=0,
                  bordercolor=BG, lightcolor=BG, darkcolor=BG, font=FONT, padding=(4, 0))
     st.map("Treeview.Heading", background=[("active", SEL)], foreground=[("active", SELTXT)])
@@ -1174,7 +1238,7 @@ class MenuPop:
             name, accel, fn = item
             row = tk.Frame(self.win, bg=BG)
             row.pack(side="top", fill="x")
-            left = tk.Label(row, text=name, bg=BG, fg=FG, anchor="w", justify="left",
+            left = tk.Label(row, text=name, bg=BG, fg=MENU_FG, anchor="w", justify="left",
                             font=TREE_FONT, padx=12, pady=3, cursor="hand2")
             right = tk.Label(row, text=accel, bg=BG, fg=ADDR_FG, anchor="e", font=TREE_FONT,
                              padx=12, pady=3, cursor="hand2")
@@ -1182,7 +1246,7 @@ class MenuPop:
             right.pack(side="right")
 
             def paint(on, r=row, a=left, b=right):
-                bg, fg = (SEL, SELTXT) if on else (BG, FG)
+                bg, fg = (SEL, SELTXT) if on else (BG, MENU_FG)
                 for x in (r, a, b):
                     x.configure(bg=bg)
                 a.configure(fg=fg)
@@ -1308,6 +1372,7 @@ class App(tk.Toplevel):
         self._mid = None
         self._lock = False
         self.tpath = {}
+        self.tpainted = set()   # folder rows that carry the selection tag
         self.unloaded = set()
         self.apps = load_openwith()     # recently used "Open with" programs
         self.preview_on = False         # preview pane shown or hidden
@@ -1522,7 +1587,7 @@ class App(tk.Toplevel):
                          takefocus=0, pady=0)
 
     def mkmenu(self, parent=None):
-        return tk.Menu(parent or self, tearoff=0, bg=BG, fg=FG, activebackground=SEL,
+        return tk.Menu(parent or self, tearoff=0, bg=BG, fg=MENU_FG, activebackground=SEL,
                        activeforeground=SELTXT, bd=0, relief="flat", font=self.font)
 
     def run_menu(self, m, ev):
@@ -1845,7 +1910,16 @@ class App(tk.Toplevel):
         for iid in [i for i in self.unloaded if self._is_open(i)]:
             self.tree_expand(iid)
 
+    def tree_path_of(self, iid):
+        p = self.tpath.get(iid)
+        return "" if p in (None, PIN_MARK, NET_MARK, RECENT_MARK) else p
+
+    def paint_tree_sel(self, full=False):
+        """Selected folder: Explorer: folder pane highlighted font colour on highlight colour."""
+        paint_selection(self.tv, self.tpainted, self.tree_path_of, TSEL_FG, TSEL_BG, full)
+
     def on_tree_select(self, _ev=None):
+        self.paint_tree_sel()
         sel = self.tv.selection()
         if not sel or not self.cur:
             return
@@ -2365,6 +2439,8 @@ class App(tk.Toplevel):
                 walk(iid)
 
         walk("")
+        self.tpainted.clear()
+        self.paint_tree_sel(full=True)
 
     # ---- top bar
     def show_addr(self):
@@ -2574,7 +2650,8 @@ class App(tk.Toplevel):
         self.pv_title.pack(fill="x", padx=6, pady=(1, 0))
         self.pv_text = tk.Text(self.pv_frame, bg=BG, fg=FG, insertbackground=FG, relief="flat", bd=0,
                                highlightthickness=0, font=self.font, wrap="none", padx=6, pady=1,
-                               selectbackground=SEL, selectforeground=SELTXT)
+                               selectbackground=XSEL_BG, selectforeground=XSEL_FG,
+                               inactiveselectbackground=XSEL_BG)
         self.pv_img = tk.Label(self.pv_frame, bg=BG)
 
     def _show_pane(self, which):
@@ -3397,7 +3474,9 @@ ED_FONT_TARGETS = {"body": "Body", "menu": "Menu", "header": "Header",
 
 COLOR_LABELS = {
     "body_bg": "Body: background", "body_fg": "Body: text",
+    "body_sel_bg": "Body: highlight", "body_sel_fg": "Body: highlighted text",
     "menu_bg": "Menu: background", "menu_fg": "Menu: text",
+    "menu_sel_bg": "Menu: highlight", "menu_sel_fg": "Menu: highlighted text",
     "header_bg": "Header: background", "header_fg": "Header: text",
     "tab_bg": "Tab: background", "tab_fg": "Tab: text",
     "tab_active_bg": "Active tab: background", "tab_active_fg": "Active tab: text",
@@ -3408,7 +3487,9 @@ COLOR_LABELS = {
 ED_DEFAULTS = {
     "colors": {
         "body_bg": "#0d0d0d", "body_fg": "#e6e6e6",
+        "body_sel_bg": "#808080", "body_sel_fg": "#f2f2f2",
         "menu_bg": "#1c1c1c", "menu_fg": "#e6e6e6",
+        "menu_sel_bg": "#3a3a3a", "menu_sel_fg": "#e6e6e6",
         "header_bg": "#000000", "header_fg": "#cfcfcf",
         "tab_bg": "#000000", "tab_fg": "#8c8c8c",
         "tab_active_bg": "#0d0d0d", "tab_active_fg": "#696969",
@@ -3433,8 +3514,10 @@ def ed_load_settings():
     try:
         with open(ED_SETTINGS_FILE, "r", encoding="utf-8") as fh:
             saved = json.load(fh)
+        saved_colors = saved.get("colors", {})
         for key in ("colors", "fonts", "sizes"):
             settings[key].update(saved.get(key, {}))
+        ed_migrate_colors(settings["colors"], saved_colors)
         settings["word_wrap"] = saved.get("word_wrap", settings["word_wrap"])
         settings["soft_wrap"] = saved.get("soft_wrap", settings["soft_wrap"])
         settings["md_highlight"] = saved.get("md_highlight", settings["md_highlight"])
@@ -3446,6 +3529,26 @@ def ed_load_settings():
     except (OSError, ValueError):
         pass
     return settings
+
+
+def ed_migrate_colors(colors, saved):
+    """Settings saved before rev15 have no text-selection or menu-highlight colours. Start them from
+    what those widgets showed before (active-tab colours; menu text fixed gray), unless that colour
+    matches the background behind it, which made the highlight invisible."""
+    if not saved:
+        return
+    d = ED_DEFAULTS["colors"]
+    if "body_sel_bg" not in saved:
+        old = saved.get("tab_active_bg", d["tab_active_bg"])
+        visible = old.lower() != colors["body_bg"].lower()
+        colors["body_sel_bg"] = old if visible else d["body_sel_bg"]
+        colors["body_sel_fg"] = colors["body_fg"] if visible else d["body_sel_fg"]
+    if "menu_sel_bg" not in saved:
+        old = saved.get("tab_active_bg", d["tab_active_bg"])
+        visible = old.lower() != colors["menu_bg"].lower()
+        colors["menu_sel_bg"] = old if visible else d["menu_sel_bg"]
+        colors["menu_sel_fg"] = UI_TEXT if visible else d["menu_sel_fg"]
+        colors["menu_fg"] = UI_TEXT       # the menu text was fixed gray before; keep its look
 
 
 def ed_save_settings(settings):
@@ -3505,33 +3608,37 @@ def normalize_hex(text):
 EXPLORER_DEFAULTS = {"FG": "#c8c8c8", "BG": "#000000", "SEL": "#808080", "SELTXT": "#f2f2f2",
                      "TAB_BG": "#000000", "TAB_FG": "#c8c8c8", "ACT_BG": "#808080", "ACT_FG": "#f2f2f2",
                      "TREE_FG": "#c8c8c8", "SCROLL_BD": "#3a3a3a", "SCROLL_BG": "#000000", "SCROLL_EDGE": "#000000",
-                     "SPLIT_BG": "#2a2a2a"}
+                     "SPLIT_BG": "#2a2a2a", "XSEL_BG": "#808080", "XSEL_FG": "#f2f2f2",
+                     "TSEL_BG": "#808080", "TSEL_FG": "#f2f2f2", "MENU_FG": "#c8c8c8"}
 
-# One row per element in the colour dialog: (label, text colour slot, background slot, font target).
-# A slot is ("x", key) for an explorer colour or ("e", key) for an editor colour.
-ROWS = [("Explorer: text", ("x", "FG"), None, ("x", "xp")),
-        ("Folder pane: text", ("x", "TREE_FG"), None, None),
-        ("Explorer: background", None, ("x", "BG"), None),
-        ("Explorer: scrollbar background", None, ("x", "SCROLL_BG"), None),
-        ("Explorer: scrollbar thumb", None, ("x", "SCROLL_BD"), None),
-        ("Explorer: scrollbar border", None, ("x", "SCROLL_EDGE"), None),
-        ("Dividers between panes", None, ("x", "SPLIT_BG"), None),
-        ("Colors window: background", None, ("e", "dlg_bg"), None),
-        ("Colors window: text", ("e", "dlg_fg"), None, None),
-        ("Colors window: font", None, None, ("e", "dlg")),
-        ("Highlighted row", ("x", "SELTXT"), ("x", "SEL"), None),
-        ("Tabs", ("x", "TAB_FG"), ("x", "TAB_BG"), None),
-        ("Active tab", ("x", "ACT_FG"), ("x", "ACT_BG"), None),
-        ("Editor: body", ("e", "body_fg"), ("e", "body_bg"), ("e", "body")),
-        ("Editor: menu", ("e", "menu_fg"), ("e", "menu_bg"), ("e", "menu")),
-        ("Editor: header", ("e", "header_fg"), ("e", "header_bg"), ("e", "header")),
-        ("Editor: tabs", ("e", "tab_fg"), ("e", "tab_bg"), ("e", "tab")),
-        ("Editor: active tab", ("e", "tab_active_fg"), ("e", "tab_active_bg"), None),
-        ("Editor: line numbers", ("e", "linenum_fg"), ("e", "linenum_bg"), ("e", "linenum")),
-        ("Editor: border", None, ("e", "border"), None),
-        ("Editor: scrollbar", None, ("e", "scroll_bg"), None),
-        ("Editor: scrollbar thumb", None, ("e", "scroll_thumb"), None),
-        ("Editor: scrollbar border", None, ("e", "scroll_border"), None)]
+# One row per element in the colour dialog:
+# (label, font colour, highlighted font colour, highlight colour, background colour, font target).
+# A colour slot is ("x", key) for an explorer colour or ("e", key) for an editor colour; None = not used.
+# Explorer and Editor follow the same order: text, side column, tabs, menus, header, divider/border,
+# scroll bars. "Highlighted" = selected files and folders, selected text, the active tab, or the menu
+# item under the pointer.
+ROWS = [("Explorer: text", ("x", "FG"), ("x", "XSEL_FG"), ("x", "XSEL_BG"), ("x", "BG"), ("x", "xp")),
+        ("Explorer: folder pane", ("x", "TREE_FG"), ("x", "TSEL_FG"), ("x", "TSEL_BG"), None, None),
+        ("Explorer: tabs", ("x", "TAB_FG"), ("x", "ACT_FG"), ("x", "ACT_BG"), ("x", "TAB_BG"), None),
+        ("Explorer: menus", ("x", "MENU_FG"), ("x", "SELTXT"), ("x", "SEL"), None, None),
+        ("Explorer: dividers", None, None, None, ("x", "SPLIT_BG"), None),
+        ("Explorer: scrollbar background", None, None, None, ("x", "SCROLL_BG"), None),
+        ("Explorer: scrollbar thumb", None, None, None, ("x", "SCROLL_BD"), None),
+        ("Explorer: scrollbar border", None, None, None, ("x", "SCROLL_EDGE"), None),
+        ("Editor: text", ("e", "body_fg"), ("e", "body_sel_fg"), ("e", "body_sel_bg"), ("e", "body_bg"), ("e", "body")),
+        ("Editor: line numbers", ("e", "linenum_fg"), None, None, ("e", "linenum_bg"), ("e", "linenum")),
+        ("Editor: tabs", ("e", "tab_fg"), ("e", "tab_active_fg"), ("e", "tab_active_bg"), ("e", "tab_bg"), ("e", "tab")),
+        ("Editor: menu", ("e", "menu_fg"), ("e", "menu_sel_fg"), ("e", "menu_sel_bg"), ("e", "menu_bg"), ("e", "menu")),
+        ("Editor: header", ("e", "header_fg"), None, None, ("e", "header_bg"), ("e", "header")),
+        ("Editor: border", None, None, None, ("e", "border"), None),
+        ("Editor: scrollbar background", None, None, None, ("e", "scroll_bg"), None),
+        ("Editor: scrollbar thumb", None, None, None, ("e", "scroll_thumb"), None),
+        ("Editor: scrollbar border", None, None, None, ("e", "scroll_border"), None),
+        ("Colours window: text", ("e", "dlg_fg"), None, None, None, None),
+        ("Colours window: background", None, None, None, ("e", "dlg_bg"), None),
+        ("Colours window: font", None, None, None, None, ("e", "dlg"))]
+ROW_ALIASES = {"body": "Editor: text"}     # element names other code passes in
+THICK_ROWS = {"Explorer: dividers": "div", "Editor: border": "px"}   # rows with a thickness field
 
 
 def ed_read_session():
@@ -3546,7 +3653,10 @@ def ed_read_session():
 def apply_explorer_palette(new):
     """Set the explorer colours and repaint its widgets. Editor panes are left alone."""
     global BG, FG, SEL, SELTXT, TAB_BG, TAB_FG, ACT_BG, ACT_FG, TREE_FG, SCROLL_BD, SCROLL_BG, SCROLL_EDGE, SPLIT_BG
+    global XSEL_BG, XSEL_FG, TSEL_BG, TSEL_FG, MENU_FG
     old_bg, old_fg, old_sel, old_txt = BG, FG, SEL, SELTXT
+    XSEL_BG, XSEL_FG, TSEL_BG, TSEL_FG = new["XSEL_BG"], new["XSEL_FG"], new["TSEL_BG"], new["TSEL_FG"]
+    MENU_FG = new["MENU_FG"]
     BG, FG, SEL, SELTXT = new["BG"], new["FG"], new["SEL"], new["SELTXT"]
     TAB_BG, TAB_FG, ACT_BG, ACT_FG = new["TAB_BG"], new["TAB_FG"], new["ACT_BG"], new["ACT_FG"]
     TREE_FG = new["TREE_FG"]
@@ -3580,10 +3690,14 @@ def apply_explorer_palette(new):
     style_all()
     for w in list(WINDOWS):
         for t in w.tabs:
+            t.paint_sel(full=True)
             t.vs.draw()
             t.hs.draw()
         w.tvs.draw()
         w.tvh.draw()
+        w.paint_tree_sel(full=True)
+        if getattr(w, "pv_text", None) is not None:
+            w.pv_text.configure(selectbackground=XSEL_BG, selectforeground=XSEL_FG, inactiveselectbackground=XSEL_BG)
 
 
 MAG_N = 15                 # magnifier grid: cells per side (odd)
@@ -3886,16 +4000,17 @@ def scroll_dialog(owner):
 
 
 def unified_dialog(owner, element="All"):
-    """Colours and font for the explorer and the editor: one element dropdown, with All."""
+    """Colours and font for the explorer and the editor: one element dropdown, with All.
+    Fields: font, size, font colour, highlighted font colour, highlight colour, background colour;
+    a field the chosen element does not have is greyed out."""
     top = owner.winfo_toplevel()
-    pend_x = {"FG": FG, "BG": BG, "SEL": SEL, "SELTXT": SELTXT,
-              "TAB_BG": TAB_BG, "TAB_FG": TAB_FG, "ACT_BG": ACT_BG, "ACT_FG": ACT_FG,
-              "TREE_FG": TREE_FG, "SCROLL_BD": SCROLL_BD, "SCROLL_BG": SCROLL_BG, "SCROLL_EDGE": SCROLL_EDGE,
-              "SPLIT_BG": SPLIT_BG}
+    pend_x = {k: globals()[k] for k in EXPLORER_DEFAULTS}
     pend_e = {"colors": dict(ED.settings["colors"]), "fonts": dict(ED.settings["fonts"]),
               "sizes": dict(ED.settings["sizes"])}
     pend_xf = {"family": FONT.actual("family"), "size": FONT_SIZE}
     pend_b = {"px": ED.settings["border_px"], "div": ED.settings["divider_px"]}
+    FIELDS = (("fg", 1, "font color"), ("hfg", 2, "highlighted font color"),
+              ("hbg", 3, "highlight color"), ("bg", 4, "background color"))
 
     def cget_(slot):
         return pend_x[slot[1]] if slot[0] == "x" else pend_e["colors"][slot[1]]
@@ -3936,14 +4051,16 @@ def unified_dialog(owner, element="All"):
     def rows_for(label):
         return ROWS if label == "All" else [r for r in ROWS if r[0] == label]
 
-    def targets(label):
-        rows = rows_for(label)
-        fgs = [r[1] for r in rows if r[1]]
-        bgs = [r[2] for r in rows if r[2]]
-        fonts = list(dict.fromkeys(r[3] for r in rows if r[3]))
-        return fgs, bgs, fonts
+    def slots(label, field):
+        """Colour slots behind one field for the chosen element (All: every element that has it)."""
+        idx = dict((f, i) for f, i, _ in FIELDS)[field]
+        return list(dict.fromkeys(r[idx] for r in rows_for(label) if r[idx]))
+
+    def font_targets(label):
+        return list(dict.fromkeys(r[5] for r in rows_for(label) if r[5]))
 
     labels = ["All"] + [r[0] for r in ROWS]
+    element = ROW_ALIASES.get(element, element)
     fams = set(tkfont.families(ROOT))
     names = list(dict.fromkeys([f for f in FONT_CHOICES if f in fams] +
                                [n for variants in ED.families.values() for _, n in variants]))
@@ -3956,16 +4073,15 @@ def unified_dialog(owner, element="All"):
     elem_var = tk.StringVar(value="All" if element not in labels else element)
     font_var = tk.StringVar()
     size_var = tk.StringVar()
-    fg_var = tk.StringVar()
-    bg_var = tk.StringVar()
+    cvars = {f: tk.StringVar() for f, _, _ in FIELDS}
     state = {"label": elem_var.get(), "busy": False}
 
     def styled_menu(var, options, command=None):
-        # Dropdown uses the explorer's file view colours (background and text).
+        # Dropdown uses the explorer's menu colours (background, text, highlight).
         m = tk.OptionMenu(dlg, var, *options, command=command)
-        m.config(bg=BG, fg=FG, bd=0, highlightthickness=0, width=22,
-                 disabledforeground=FG, activebackground=BG, activeforeground=FG)
-        m["menu"].config(bg=BG, fg=FG, bd=0, activebackground=SEL, activeforeground=SELTXT)
+        m.config(bg=BG, fg=MENU_FG, bd=0, highlightthickness=0, width=26,
+                 disabledforeground=MENU_FG, activebackground=BG, activeforeground=MENU_FG)
+        m["menu"].config(bg=BG, fg=MENU_FG, bd=0, activebackground=SEL, activeforeground=SELTXT)
         return m
 
     def entry(var):
@@ -3992,46 +4108,48 @@ def unified_dialog(owner, element="All"):
                            fg=ED.color("body_fg"), bd=0, disabledbackground=ED.color("body_bg"),
                            disabledforeground=UI_TEXT, readonlybackground=ED.color("body_bg"))
     size_spin.grid(row=2, column=1, sticky="w", padx=6)
-    tk.Label(dlg, text="font color", bg=bg, fg=fg, anchor="w").grid(row=3, column=0, sticky="w", padx=14, pady=5)
-    fg_entry = entry(fg_var)
-    fg_entry.grid(row=3, column=1, sticky="we", padx=6)
-    pick_fg = small_button("...", lambda: pick(fg_var))
-    pick_fg.grid(row=3, column=2, padx=6)
-    tk.Label(dlg, text="highlight color", bg=bg, fg=fg, anchor="w").grid(row=4, column=0, sticky="w", padx=14, pady=5)
-    bg_entry = entry(bg_var)
-    bg_entry.grid(row=4, column=1, sticky="we", padx=6)
-    pick_bg = small_button("...", lambda: pick(bg_var))
-    pick_bg.grid(row=4, column=2, padx=6)
+    entries, picks = {}, {}
+    for i, (field, _idx, text) in enumerate(FIELDS):
+        r = 3 + i
+        tk.Label(dlg, text=text, bg=bg, fg=fg, anchor="w").grid(row=r, column=0, sticky="w", padx=14, pady=5)
+        entries[field] = entry(cvars[field])
+        entries[field].grid(row=r, column=1, sticky="we", padx=6)
+        picks[field] = small_button("...", lambda f=field: pick(f))
+        picks[field].grid(row=r, column=2, padx=6)
     normal = tk.Label(dlg, text="Normal text", padx=10, pady=4, anchor="w")
-    normal.grid(row=5, column=0, columnspan=3, sticky="we", padx=14, pady=(12, 0))
-    highlight = tk.Label(dlg, text="Highlighted row", padx=10, pady=4, anchor="w")
-    highlight.grid(row=6, column=0, columnspan=3, sticky="we", padx=14)
+    normal.grid(row=7, column=0, columnspan=3, sticky="we", padx=14, pady=(12, 0))
+    highlight = tk.Label(dlg, text="Highlighted text", padx=10, pady=4, anchor="w")
+    highlight.grid(row=8, column=0, columnspan=3, sticky="we", padx=14)
+
+    def first(field):
+        s = slots(state["label"], field)
+        return cget_(s[0]) if s else None
 
     def refresh():
-        fgs, bgs, _ = targets(state["label"])
         family = font_var.get() or "Consolas"
         size = int(size_var.get()) if size_var.get().isdigit() else BASE_SIZE
-        text_fg = cget_(fgs[0]) if fgs else UI_TEXT
-        hl_bg = cget_(bgs[0]) if bgs else bg
-        normal.config(font=(family, size), bg=bg, fg=text_fg)
-        highlight.config(font=(family, size), bg=hl_bg, fg=text_fg)
+        text_fg = first("fg") or UI_TEXT
+        back = first("bg") or bg
+        normal.config(font=(family, size), bg=back, fg=text_fg)
+        highlight.config(font=(family, size), bg=first("hbg") or back, fg=first("hfg") or text_fg)
 
     def load():
         label = elem_var.get()
-        fgs, bgs, fonts = targets(label)
         state["label"] = label
         state["busy"] = True
+        fonts = font_targets(label)
         ft = fonts[0] if fonts else None
         font_var.set(fget_(ft) if ft else "")
         size_var.set(str(sget_(ft)) if ft else "")
-        fg_var.set(cget_(fgs[0]) if fgs else "")
-        bg_var.set(cget_(bgs[0]) if bgs else "")
         enable(font_menu, bool(ft))
         enable(size_spin, bool(ft))
-        enable(fg_entry, bool(fgs))
-        enable(pick_fg, bool(fgs))
-        if label in ("Editor: border", "Dividers between panes"):
-            border_var.set(str(pend_b["div" if label == "Dividers between panes" else "px"]))
+        for field, _idx, _text in FIELDS:
+            v = first(field)
+            cvars[field].set(v or "")
+            enable(entries[field], v is not None)
+            enable(picks[field], v is not None)
+        if label in THICK_ROWS:
+            border_var.set(str(pend_b[THICK_ROWS[label]]))
             border_lbl.grid()
             border_entry.grid()
         else:
@@ -4040,61 +4158,51 @@ def unified_dialog(owner, element="All"):
         state["busy"] = False
         refresh()
 
-    def on_fg(*_):
-        fgs, _, _ = targets(state["label"])
-        if state["busy"] or not fgs:
+    def on_color(field):
+        if state["busy"]:
             return
-        v = normalize_hex(fg_var.get())
+        v = normalize_hex(cvars[field].get())
         if v:
-            for s in fgs:
-                cset_(s, v)
-            refresh()
-
-    def on_bg(*_):
-        _, bgs, _ = targets(state["label"])
-        if state["busy"] or not bgs:
-            return
-        v = normalize_hex(bg_var.get())
-        if v:
-            for s in bgs:
+            for s in slots(state["label"], field):
                 cset_(s, v)
             refresh()
 
     def on_font(*_):
-        _, _, fonts = targets(state["label"])
+        fonts = font_targets(state["label"])
         if not state["busy"] and fonts and font_var.get():
             for t in fonts:
                 fset_(t, font_var.get())
             refresh()
 
     def on_size(*_):
-        _, _, fonts = targets(state["label"])
+        fonts = font_targets(state["label"])
         if not state["busy"] and fonts and size_var.get().isdigit():
             for t in fonts:
                 sset_(t, int(size_var.get()))
             refresh()
 
-    def pick(var):
-        fgs, bgs, _ = targets(state["label"])
-        slot = fgs[0] if var is fg_var else bgs[0]
-        res = choose_color(dlg, "Font color", cget_(slot))
+    def pick(field):
+        cur = first(field)
+        if cur is None:
+            return
+        title = dict((f, t) for f, _, t in FIELDS)[field].capitalize()
+        res = choose_color(dlg, title, cur)
         if res:
-            var.set(res)
+            cvars[field].set(res)
 
     def fix_entries(_event=None):
-        fgs, bgs, _ = targets(state["label"])
-        if fgs:
-            fg_var.set(normalize_hex(fg_var.get()) or cget_(fgs[0]))
-        if bgs:
-            bg_var.set(normalize_hex(bg_var.get()) or cget_(bgs[0]))
+        for field, _idx, _text in FIELDS:
+            cur = first(field)
+            if cur is not None:
+                cvars[field].set(normalize_hex(cvars[field].get()) or cur)
 
     def reset():
         label = state["label"]
         for row in rows_for(label):
-            for slot in (row[1], row[2]):
+            for slot in row[1:5]:
                 if slot:
                     cset_(slot, default_color(slot))
-        for t in targets(label)[2]:
+        for t in font_targets(label):
             fset_(t, default_font(t))
             sset_(t, default_size(t))
         load()
@@ -4135,29 +4243,24 @@ def unified_dialog(owner, element="All"):
 
     font_var.trace_add("write", on_font)
     size_var.trace_add("write", on_size)
-    fg_var.trace_add("write", on_fg)
-    bg_var.trace_add("write", on_bg)
-    fg_entry.bind("<Return>", fix_entries)
-    fg_entry.bind("<FocusOut>", fix_entries)
-    bg_entry.bind("<Return>", fix_entries)
-    bg_entry.bind("<FocusOut>", fix_entries)
+    for field, _idx, _text in FIELDS:
+        cvars[field].trace_add("write", lambda *_a, f=field: on_color(f))
+        entries[field].bind("<Return>", fix_entries)
+        entries[field].bind("<FocusOut>", fix_entries)
     border_var = tk.StringVar()
     border_lbl = tk.Label(dlg, text="thickness px", bg=bg, fg=fg, anchor="w")
     border_entry = entry(border_var)
-    border_lbl.grid(row=7, column=0, sticky="w", padx=14, pady=5)
-    border_entry.grid(row=7, column=1, sticky="w", padx=6)
-
-    def thick_key():
-        return "div" if state["label"] == "Dividers between panes" else "px"
+    border_lbl.grid(row=9, column=0, sticky="w", padx=14, pady=5)
+    border_entry.grid(row=9, column=1, sticky="w", padx=6)
 
     def on_border(*_):
-        s = border_var.get().strip()
-        if s.isdigit() and 0 <= int(s) <= 12:
-            pend_b[thick_key()] = int(s)
+        t = border_var.get().strip()
+        if state["label"] in THICK_ROWS and t.isdigit() and 0 <= int(t) <= 12:
+            pend_b[THICK_ROWS[state["label"]]] = int(t)
 
     border_var.trace_add("write", on_border)
     btns = tk.Frame(dlg, bg=bg)
-    btns.grid(row=8, column=0, columnspan=3, pady=(16, 12))
+    btns.grid(row=10, column=0, columnspan=3, pady=(16, 12))
     for text, cmd in (("apply", apply), ("reset", reset), ("scroll bars...", lambda: scroll_dialog(dlg)),
                       ("close", dlg.destroy)):
         tk.Button(btns, text=text, command=cmd, bd=0, padx=14, pady=4, bg=bg,
@@ -4642,7 +4745,8 @@ class EditorWindow:
         fam, base = self.app.font("body")
         size = max(6, min(48, base + self.md_delta))
         win.title("MD view - %s" % self.active.title)
-        t.configure(font=(fam, size), bg=c("body_bg"), fg=c("body_fg"), selectbackground=c("tab_active_bg"))
+        t.configure(font=(fam, size), bg=c("body_bg"), fg=c("body_fg"), selectbackground=c("body_sel_bg"),
+                    selectforeground=c("body_sel_fg"), inactiveselectbackground=c("body_sel_bg"))
         self.md_sb.draw()
         for lvl in range(1, 7):
             t.tag_configure("h%d" % lvl, font=(fam, size + (7 - lvl) * 2, "bold"),
@@ -4656,6 +4760,7 @@ class EditorWindow:
         t.tag_configure("tbl", font=(fam, size), foreground=c("body_fg"))
         t.tag_configure("quote", foreground=c("tab_fg"), lmargin1=22, lmargin2=22, spacing1=4, spacing3=4)
         t.tag_configure("link", foreground=c("header_fg"), underline=True)
+        t.tag_raise("sel")       # selected text shows over code blocks and other tag colours
         keep = t.yview()[0]
         t.configure(state="normal")
         for f in self.md_embeds:
@@ -4745,7 +4850,9 @@ class EditorWindow:
         frame = tk.Frame(t, bg=c("body_bg"))
         tt = tk.Text(frame, wrap="none", bd=0, highlightthickness=0, padx=6, pady=2,
                      height=len(out), width=min(len(out[0]), avail),
-                     font=(fam, size), bg=c("body_bg"), fg=c("body_fg"), cursor="arrow", takefocus=0)
+                     font=(fam, size), bg=c("body_bg"), fg=c("body_fg"), cursor="arrow", takefocus=0,
+                     selectbackground=c("body_sel_bg"), selectforeground=c("body_sel_fg"),
+                     inactiveselectbackground=c("body_sel_bg"))
         hs = ThinScrollbar(frame, self.app, tt.xview, horizontal=True, area="md")
 
         def xset(a, b):
@@ -4759,6 +4866,7 @@ class EditorWindow:
         tt.configure(xscrollcommand=xset)
         tt.insert("1.0", "\n".join(out))
         tt.tag_configure("b", font=(fam, size, "bold"))
+        tt.tag_raise("sel")
         tt.tag_add("b", "2.0", "2.end")
         tt.configure(state="disabled")
         tt.pack(side="top")
@@ -4946,6 +5054,7 @@ class EditorWindow:
         t.tag_configure("hl_str", foreground="#ce9178")
         t.tag_configure("hl_kw", foreground="#569cd6")
         t.tag_configure("hl_deco", foreground="#dcdcaa")
+        t.tag_raise("sel")       # selected text keeps Editor: text highlight colours over these
 
     def paint_hl(self):
         """HL button: blue while highlighting is on, dim when off."""
@@ -5391,15 +5500,15 @@ class EdApp:
         if getattr(self, "menu", None) is not None:
             self.menu.destroy()
         c = self.color
-        self.menu = tk.Menu(win.win, tearoff=0, bg=c("menu_bg"), fg=UI_TEXT,
-                            activebackground=c("tab_active_bg"), activeforeground=UI_TEXT,
+        self.menu = tk.Menu(win.win, tearoff=0, bg=c("menu_bg"), fg=c("menu_fg"),
+                            activebackground=c("menu_sel_bg"), activeforeground=c("menu_sel_fg"),
                             font=self.font("menu"), bd=0)
         m = self.menu
         m.add_command(label="New tab", accelerator="Ctrl+N", command=lambda: win.new_tab())
         m.add_command(label="New window", accelerator="Ctrl+Shift+N", command=self.new_window)
         m.add_command(label="Open...", accelerator="Ctrl+O", command=self.open_file)
-        recent = tk.Menu(m, tearoff=0, bg=c("menu_bg"), fg=UI_TEXT,
-                         activebackground=c("tab_active_bg"), font=self.font("menu"))
+        recent = tk.Menu(m, tearoff=0, bg=c("menu_bg"), fg=c("menu_fg"), activebackground=c("menu_sel_bg"),
+                         activeforeground=c("menu_sel_fg"), font=self.font("menu"))
         if self.settings["recent"]:
             for path in self.settings["recent"]:
                 recent.add_command(label=os.path.basename(path), command=lambda p=path: self.open_path(p))
@@ -5466,8 +5575,9 @@ class EdApp:
             w.text.config(bg=c("body_bg"), fg=c("body_fg"), insertbackground=c("body_fg"),
                           highlightbackground=c("border"), highlightcolor=c("border"),
                           highlightthickness=self.settings["border_px"],
-                          selectbackground=c("tab_active_bg"), selectforeground=c("body_fg"),
-                          font=self.font("body"))
+                          selectbackground=c("body_sel_bg"), selectforeground=c("body_sel_fg"),
+                          inactiveselectbackground=c("body_sel_bg"), font=self.font("body"))
+            w.text.tag_raise("sel")       # selected text shows above the markdown colours
             w.scroll.draw()
             self.paint_window(w)
             w.paint_titlebar()
