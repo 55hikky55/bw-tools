@@ -77,7 +77,7 @@ To open the explorer in a folder, pass the folder path: `python cmdexplorer.py "
 ### Features
 
 - **Tabs**: a tab column on the left. Collapsed, it shows each tab's first letter; hover to expand it, or pin it open with Ctrl+B. Drag a tab to reorder it, drag it out to open a new window, or drop it on another window's tab column to move it there. The tab that is showing is highlighted.
-- **Folder tree**: Quick access, Recent (right-click Recent to set how many show, 0 to 100), drives and Network. Drag files from the list onto a folder in the tree to move them (same drive) or copy them (another drive).
+- **Folder tree**: Quick access, Recent (right-click Recent to set how many show, 0 to 100), drives and Network. Network starts empty: add network folders to `NET_PATHS` near the top of CMDEXPLORER.PY, for example `NET_PATHS = [r"\\fileserver"]`. Drag files from the list onto a folder in the tree to move them (same drive) or copy them (another drive).
 - **Selection**: selected files and folders are highlighted in the file list and the folder tree, by click or arrow keys.
 - **Columns**: right-click a column heading (Name, Date modified, Type, Size) to show or hide columns.
 - **Open with**: right-click a file > Open with: a recent program, any .exe, or the Windows "How do you want to open this?" dialog. Right-click a folder > Open cmd here.
