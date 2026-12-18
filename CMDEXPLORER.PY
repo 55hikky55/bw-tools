@@ -107,7 +107,9 @@ VISIBLE_COLS = ["name", "date", "type", "size"]   # detail columns shown; name a
 DATE_SCALE = 1.0      # width of the Date modified column (Ctrl+wheel over that column); 0.10-2.0
 NET_MARK = "\\x00network"
 # Network folders (UNC paths) shown under Network in the folder tree. Add more here.
-NET_PATHS = [r"\\usavsfs"]
+# Add your own, e.g.
+# NET_PATHS = [r"\\fileserver", r"\\fileserver\share"]
+NET_PATHS = []
 SESSION_FILE = os.path.join(_LOCAL, "cmdexplorer", "session.json")
 PIN_LABELS = {}   # Quick access labels: normalized path -> short name
 NT = os.name == "nt"
