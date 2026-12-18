@@ -23,6 +23,9 @@ Item style: right-click a tab, a folder/file in the tree or a file in the list >
 Font color / Font changes only that item.
 Collapsed tab strips (Explorer and Editor): one shared width that fits one letter of the larger
 tab font, so the first letter always shows; it follows Ctrl+wheel over either tab column.
+Ctrl+0: the section under the mouse pointer (else the one last clicked) goes back to 100% zoom.
+Pressed again where that section is already at 100%, it asks "Reset zoom for all sections to 100%?"
+(Yes / No, default No); Yes returns every section of cmdexplorer to 100%.
 Ctrl+Tab / Ctrl+Shift+Tab: next / previous tab of the section under the mouse pointer (else the
 section with the keyboard focus): editor tabs in the MD editor, folder tabs in the file explorer.
 Editor tabs: the tab of the file shown in the editor uses Editor: tabs > highlight color and
@@ -1168,6 +1171,109 @@ def ctrl_zoom(e, step):
                 ED.zoom_tabs(step)
                 return
     zoom_all(step, app)
+
+
+def zoom_section(w):
+    """Which zoom section widget w is in, matching the Ctrl+wheel areas: 'md' (MD view window),
+    'edtabs' (editor tab column), 'editor' (editor text, line numbers and top bar), 'xtabs'
+    (explorer tab column), 'tree' (folder tree and toolbar), 'files' (file view and the rest of
+    the explorer), or None. The Date modified column ('date') is picked by ctrl_zero."""
+    if w is None:
+        return None
+    for pane in list(ED.windows):
+        if getattr(pane, "md_win", None) is not None and under(w, pane.md_win):
+            return "md"
+        if under(w, pane.bar) or under(w, pane.tab_strip):
+            return "edtabs"
+        if under(w, pane.win):
+            return "editor"
+    app = app_of(w)
+    if app is None:
+        return None
+    if under(w, app.side):
+        return "xtabs"
+    if under(w, app.tree_pane) or under(w, app.toolbar):
+        return "tree"
+    return "files"
+
+
+def _zoom_state():
+    """(current, 100 %) value of every zoom section."""
+    sz, d = ED.settings["sizes"], ED_DEFAULTS["sizes"]
+    md = [p.md_delta for p in ED.windows]
+    return {"files": (FONT_SIZE, BASE_SIZE), "tree": (TREE_SIZE, BASE_SIZE), "date": (DATE_SCALE, 1.0),
+            "xtabs": (sz.get("xtab", 10), d["xtab"]), "edtabs": (sz["tab"], d["tab"]),
+            "editor": (tuple(sz[k] for k in ("body", "linenum", "header")),
+                       tuple(d[k] for k in ("body", "linenum", "header"))),
+            "md": (tuple(md), tuple(0 for _ in md))}
+
+
+def zoom_reset(section, app=None):
+    """Return one zoom section to 100 %."""
+    cur, base = _zoom_state()[section]
+    if section == "files":
+        zoom_all(BASE_SIZE - FONT_SIZE, app)
+    elif section == "tree":
+        tree_zoom(BASE_SIZE - TREE_SIZE, app)
+    elif section == "date":
+        date_zoom(round((1.0 - DATE_SCALE) * 10), app)
+    elif section == "xtabs":
+        ED.zoom_xtab(base - cur)
+    elif section == "edtabs":
+        ED.zoom_tabs(base - cur)
+    elif section == "editor":
+        ED.zoom(0)
+    elif section == "md":
+        for p in ED.windows:
+            if p.md_delta:
+                p._md_zoom(0)
+
+
+def ctrl_zero(e=None):
+    """Ctrl+0: the section under the mouse pointer (else the one with the keyboard focus) goes back
+    to 100 %. Pressed again where that section is already at 100 %, it offers to reset every section."""
+    try:
+        px, py = ROOT.winfo_pointerx(), ROOT.winfo_pointery()
+        w = ROOT.winfo_containing(px, py)
+    except (tk.TclError, KeyError):
+        px = py = 0
+        w = None
+    section = zoom_section(w)
+    if section is None:
+        try:
+            w = ROOT.focus_get()
+        except (tk.TclError, KeyError):
+            w = None
+        section = zoom_section(w)
+    if section is None:
+        w = getattr(e, "widget", None)
+        section = zoom_section(w) or "files"
+    app = app_of(w)
+    if section == "files" and app is not None and app.cur is not None and under(w, app.cur.lv):
+        lv = app.cur.lv
+        col = lv.identify_column(px - lv.winfo_rootx())
+        n = int(col[1:]) if col[1:].isdigit() else 0
+        if 1 <= n <= len(VISIBLE_COLS) and VISIBLE_COLS[n - 1] == "date":
+            section = "date"
+    cur, base = _zoom_state()[section]
+    if cur != base:
+        zoom_reset(section, app)
+        return "break"
+    if all(c == b for c, b in _zoom_state().values()):
+        if app is not None:
+            app.msg("zoom is 100% everywhere")
+        return "break"
+    try:
+        parent = w.winfo_toplevel() if w is not None else None
+    except tk.TclError:
+        parent = None
+    if messagebox.askyesno("Reset zoom", "Reset zoom for all sections to 100%?",
+                           default=messagebox.NO, parent=parent):
+        for sec in ("files", "tree", "date", "xtabs", "edtabs", "editor", "md"):
+            c, b = _zoom_state()[sec]
+            if c != b:
+                zoom_reset(sec, app)
+    return "break"
 
 
 def under(w, anc):
@@ -3274,7 +3380,7 @@ class App(tk.Toplevel):
 
         self.alt_keys()
 
-        self.bind("<Control-0>", lambda e: (zoom_all(BASE_SIZE - FONT_SIZE, self), "break")[1])
+        self.bind("<Control-0>", ctrl_zero)
         self.bind("<Control-b>", lambda e: (self.toggle_side_pin(), "break")[1])
         self.bind("<Control-B>", lambda e: (self.toggle_side_pin(), "break")[1])
         B("<Control-c>", lambda: self.set_clip("copy"))
@@ -4613,12 +4719,12 @@ class EditorWindow:
             "<Control-plus>": lambda: app.zoom(1),
             "<Control-minus>": lambda: app.zoom(-1),
             "<Control-underscore>": lambda: app.zoom(-1),
-            "<Control-0>": lambda: app.zoom(0),
             "<Control-b>": lambda: (toggle_side(side_kind_at_pointer("editor")), "break")[1],
             "<Control-B>": lambda: (toggle_side(side_kind_at_pointer("editor")), "break")[1],
         }
         for seq, fn in binds.items():
             self.text.bind(seq, lambda e, f=fn: (f(), "break")[1])
+        self.text.bind("<Control-0>", ctrl_zero)
         self.text.bind("<FocusIn>", lambda e: self.app.set_current(self))
 
     # ---- layout -------------------------------------------------------
@@ -4831,7 +4937,7 @@ class EditorWindow:
             txt.bind("<Control-MouseWheel>", lambda e: self._md_zoom(1 if e.delta > 0 else -1))
             txt.bind("<Control-Button-4>", lambda e: self._md_zoom(1))
             txt.bind("<Control-Button-5>", lambda e: self._md_zoom(-1))
-            txt.bind("<Control-0>", lambda e: self._md_zoom(0))
+            txt.bind("<Control-0>", ctrl_zero)
             txt.bind("<Configure>", self._md_resized)
             win.bind("<Escape>", lambda e: win.destroy())
             win.after(300, lambda: ed_dark_titlebar(win, self.app.color("header_bg"), self.app.color("header_fg")))
@@ -5368,7 +5474,7 @@ class EdApp:
             "<Control-plus>": lambda e: self.zoom(1),
             "<Control-minus>": lambda e: self.zoom(-1),
             "<Control-underscore>": lambda e: self.zoom(-1),
-            "<Control-0>": lambda e: self.zoom(0),
+            "<Control-0>": ctrl_zero,
         }
         for seq, fn in binds.items():
             r.bind_all(seq, fn)
@@ -5783,4 +5889,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main()

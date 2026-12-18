@@ -21,7 +21,7 @@ Mouse: middle click (wheel press) on a tab closes it.
        window. The tab keeps its page; a window's last tab moves too, and the
        empty window closes.
        Ctrl+wheel over a pane of claude.ai (sidebar, chat, artifacts) zooms only
-       that pane (pane_zoom.py).
+       that pane (built in since rev11; pane_zoom.py is no longer needed).
 
 Zoom (like cmdexplorer.py: Ctrl+wheel zooms the part under the pointer, the
 size is remembered, and a small note in the lower right shows the new size):
@@ -31,10 +31,14 @@ size is remembered, and a small note in the lower right shows the new size):
     size only, 6 to 48 pt, all windows.
   - Ctrl+wheel over a page that is not claude.ai: page zoom in steps
     (25% to 500%), the same steps as Ctrl+= / Ctrl+-.
-  - Ctrl+wheel over a claude.ai page: per-pane zoom (pane_zoom.py), unchanged.
+  - Ctrl+wheel over a claude.ai page: per-pane zoom, as before.
   - Ctrl+= or Ctrl++ / Ctrl+- or Ctrl+_ : page zoom of the current tab, any site.
-  - Ctrl+0: resets the part under the pointer (tab list, address bar),
-    otherwise the current page.
+  - Ctrl+0 (same as cmdexplorer.py): returns the part under the pointer to
+    100% (tab list, address bar, the claude.ai pane under the pointer, else
+    the page). If that part is already at 100%, a dialog asks
+    "Reset zoom for all sections to 100%?" (default No). Yes returns every
+    part to 100%: tab list, address bar, every open tab's page zoom and the
+    remembered per-site zoom, and every claude.ai pane zoom, in all windows.
   Page zoom is remembered per site (host) in ui.json and applied to every tab
   of that site; tab list and address bar sizes are remembered in ui.json too.
 Keys: Ctrl+T new tab, Ctrl+W close tab, Ctrl+L address bar,
@@ -78,10 +82,9 @@ from PyQt6.QtWebEngineCore import (
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWidgets import (
     QApplication, QComboBox, QDialog, QFileDialog, QGridLayout, QHBoxLayout, QLabel,
-    QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QPushButton,
+    QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPushButton,
     QStackedWidget, QVBoxLayout, QWidget,
 )
-from pane_zoom import install_pane_zoom
 
 HOME = "https://claude.ai"
 WINDOWS = []   # all windows (main and Ctrl+N or dragged-out) are kept here so they are not garbage collected
@@ -174,6 +177,100 @@ def app_qss(family):
     if not family:
         return APP_QSS
     return APP_QSS + "QMainWindow, QWidget { font-family: %s; }" % family
+
+
+# Per-pane Ctrl+wheel zoom for claude.ai (was pane_zoom.py rev1; same behavior),
+# plus window.__bwPaneZoom.resetAt(x, y) and .resetAll() for Ctrl+0.
+# A pane is a large element (most of the window's height, not the full width)
+# that sits beside its siblings; small rows, lines and buttons are not zoomed.
+# claude.ai's layout can change at any time, so this can stop working after a
+# site update.
+PANE_ZOOM_JS = r"""
+(function () {
+  if (window.__bwPaneZoom) return;
+  if (location.hostname.indexOf("claude.ai") < 0) return;
+
+  var STEP = 1.1, MIN = 0.5, MAX = 3.0;
+  var zooms = new Map();
+
+  function box(el) { return el.getBoundingClientRect(); }
+
+  function isPane(el) {
+    var b = box(el);
+    return b.height >= window.innerHeight * 0.6 && b.width <= window.innerWidth * 0.95;
+  }
+
+  function paneOf(el) {
+    var cur = el;
+    while (cur && cur !== document.body && cur.parentElement) {
+      var p = cur.parentElement;
+      var kids = Array.prototype.filter.call(p.children, function (k) {
+        var b = box(k);
+        return b.width > 0 && b.height > 0;
+      });
+      if (kids.length >= 2) {
+        var lefts = {};
+        kids.forEach(function (k) { lefts[Math.round(box(k).left / 8)] = true; });
+        if (Object.keys(lefts).length >= 2 && isPane(cur)) return cur;
+      }
+      cur = p;
+    }
+    return null;
+  }
+
+  function clear(pane) {
+    zooms.delete(pane);
+    pane.style.removeProperty("zoom");
+  }
+
+  window.__bwPaneZoom = {
+    // Ctrl+0: the zoomed pane under (x, y) back to 100%. true if one was reset.
+    resetAt: function (x, y) {
+      var el = document.elementFromPoint(x, y);
+      while (el) {
+        if (zooms.has(el)) { clear(el); return true; }
+        el = el.parentElement;
+      }
+      return false;
+    },
+    // Yes in the reset dialog: every pane back to 100%.
+    resetAll: function () {
+      Array.from(zooms.keys()).forEach(clear);
+      return true;
+    }
+  };
+
+  window.addEventListener("wheel", function (e) {
+    if (!e.ctrlKey) return;
+    e.preventDefault();
+    e.stopPropagation();
+    var target = document.elementFromPoint(e.clientX, e.clientY) || e.target;
+    var pane = paneOf(target);
+    if (!pane) return;
+    var cur = zooms.get(pane) || 1;
+    var next = e.deltaY < 0 ? cur * STEP : cur / STEP;
+    next = Math.min(MAX, Math.max(MIN, next));
+    if (Math.abs(next - 1) < 0.01) { clear(pane); return; }
+    zooms.set(pane, next);
+    pane.style.zoom = String(next);
+  }, { capture: true, passive: false });
+})();
+"""
+
+
+def install_pane_zoom(profile):
+    """Add the per-pane zoom script to a web profile. Call once before pages load."""
+    script = QWebEngineScript()
+    script.setName("bw-pane-zoom")
+    script.setSourceCode(PANE_ZOOM_JS)
+    script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentReady)
+    script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+    script.setRunsOnSubFrames(False)
+    profile.scripts().insert(script)
+
+
+RESET_TITLE = "Reset zoom"
+RESET_TEXT = "Reset zoom for all sections to 100%?"
 
 
 ROLE_TITLE = Qt.ItemDataRole.UserRole
@@ -1118,7 +1215,7 @@ class Browser(QMainWindow):
         if target is None:
             return False
         if isinstance(target, QWebEngineView) and is_claude(target.url()):
-            return False            # claude.ai: per-pane zoom in the page (pane_zoom.py)
+            return False            # claude.ai: per-pane zoom in the page (PANE_ZOOM_JS)
         d = event.angleDelta()
         delta = d.y() or d.x()
         key = target if isinstance(target, str) else "page"
@@ -1137,15 +1234,70 @@ class Browser(QMainWindow):
         return True
 
     def reset_zoom_under_pointer(self):
-        """Ctrl+0: reset the tab list or address bar under the pointer, else the page."""
+        """Ctrl+0 (like cmdexplorer.py): the part under the pointer back to 100%.
+        When that part is already at 100%, ask whether to reset every part."""
+        if getattr(self, "_asking", False):
+            return
         w = QApplication.widgetAt(QCursor.pos())
         target = self.zoom_target(w) if w is not None and w.window() is self else None
         if target == "tabs":
-            set_ui_pt("tab", BASE_PT, self)
-        elif target == "bar":
-            set_ui_pt("bar", BASE_PT, self)
+            if TAB_PT != BASE_PT:
+                set_ui_pt("tab", BASE_PT, self)
+            else:
+                self.ask_reset_all()
+            return
+        if target == "bar":
+            if BAR_PT != BASE_PT:
+                set_ui_pt("bar", BASE_PT, self)
+            else:
+                self.ask_reset_all()
+            return
+        view = target if isinstance(target, QWebEngineView) else self.stack.currentWidget()
+        if view is None:
+            self.ask_reset_all()
+            return
+        if isinstance(target, QWebEngineView) and is_claude(view.url()):
+            # The claude.ai pane under the pointer first, then the page zoom.
+            pos = view.mapFromGlobal(QCursor.pos())
+            f = view.zoomFactor() or 1.0
+            js = ("window.__bwPaneZoom ? window.__bwPaneZoom.resetAt(%d, %d) : false"
+                  % (int(pos.x() / f), int(pos.y() / f)))
+
+            def done(reset):
+                try:
+                    if reset:
+                        self.show_note("pane 100%")
+                    else:
+                        self.reset_page_or_ask(view)
+                except RuntimeError:
+                    pass
+
+            view.page().runJavaScript(js, done)
+            return
+        self.reset_page_or_ask(view)
+
+    def reset_page_or_ask(self, view):
+        if abs(view.zoomFactor() - 1.0) > 0.001:
+            self.zoom_page(0, view)
         else:
-            self.zoom_page(0)
+            self.ask_reset_all()
+
+    def ask_reset_all(self):
+        """Ctrl+0 on a part already at 100%: Yes / No to reset every part."""
+        self._asking = True
+        try:
+            box = QMessageBox(self)
+            box.setWindowTitle(RESET_TITLE)
+            box.setText(RESET_TEXT)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            box.setDefaultButton(QMessageBox.StandardButton.No)
+            box.setEscapeButton(QMessageBox.StandardButton.No)
+            yes = box.exec() == QMessageBox.StandardButton.Yes
+        finally:
+            self._asking = False
+        if yes:
+            reset_all_zoom(self)
 
     def apply_page_zoom(self, view):
         """Give a tab its site's remembered page zoom."""
@@ -1376,6 +1528,30 @@ def set_ui_pt(which, pt, app=None):
         target.show_note("%s size %d" % ("tab" if which == "tab" else "bar", pt))
 
 
+def reset_all_zoom(app=None):
+    """Every zoomable part back to 100% in all windows: tab list, address bar,
+    page zoom of every open tab (and the remembered per-site zoom) and every
+    claude.ai pane zoom."""
+    global TAB_PT, BAR_PT
+    TAB_PT = BAR_PT = BASE_PT
+    PAGE_ZOOM.clear()
+    for w in list(WINDOWS):
+        try:
+            w.apply_ui_sizes()
+            for i in range(w.stack.count()):
+                view = w.stack.widget(i)
+                view.setZoomFactor(1.0)
+                if is_claude(view.url()):
+                    view.page().runJavaScript(
+                        "window.__bwPaneZoom && window.__bwPaneZoom.resetAll();")
+        except RuntimeError:
+            pass
+    target = app or (WINDOWS[0] if WINDOWS else None)
+    if target is not None:
+        target.save_settings()
+        target.show_note("all zoom 100%")
+
+
 def blacken_title_bar(window):
     """Windows 11: black title bar, border and gray title text.
     Windows 10 ignores the color attributes (dark mode only, not pure black)."""
@@ -1468,4 +1644,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main()

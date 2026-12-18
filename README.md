@@ -12,20 +12,24 @@ Both are single files. Both were written for Windows 11.
 These steps use Microsoft Edge and PowerShell, both built into Windows.
 
 1. **Download the files.** In Edge, open https://github.com/55hikky55/bw-tools. Select the green **Code** button, then **Download ZIP**. Edge saves `bw-tools-main.zip` to the Downloads folder.
-2. **Unzip them to a folder of their own.** Open the Downloads folder, right-click `bw-tools-main.zip` and choose **Extract All...**. Set the destination to `C:\bw-tools` and select **Extract**. If Windows creates `C:\bw-tools\bw-tools-main`, move the files in it up into `C:\bw-tools`. The folder should hold `cmdexplorer.py` and `claude_bw_tabs.py` (GitHub may show them in capital letters; Windows treats the names the same).
+2. **Unzip them to a folder of their own.** Open the Downloads folder, right-click `bw-tools-main.zip` and choose **Extract All...**. Set the destination to `C:\bw-tools` and select **Extract**. If Windows creates `C:\bw-tools\bw-tools-main`, move the files in it up into `C:\bw-tools`. The folder should hold `CMDEXPLORER.PY`, `CLAUDE_BW_TABS.PY`, `CMDEXPLORER.BAT` and `CLAUDE_BW_TABS.BAT` (Windows treats capital and small letters in file names the same).
 3. **Install Python.** In Edge, open https://www.python.org/downloads/ and select the **Download Python** button for Windows. Run the downloaded installer. On its first screen, tick **Add python.exe to PATH**, then select **Install Now**.
 4. **Check Python.** Open the Start menu, type `PowerShell` and open **Windows PowerShell**. Type `python --version` and press Enter. It should print a version number such as `Python 3.13.1`. If it opens the Microsoft Store instead, run the installer again, choose **Modify** and make sure **Add Python to environment variables** is ticked.
 5. **Install the extra parts.** In the same PowerShell window, run the two `pip install` lines under Install below. Each one prints `Successfully installed ...` at the end.
-6. **Start a tool.** In PowerShell, go to the folder and start the tool:
+6. **Start a tool.** Double-click `CMDEXPLORER.BAT` to start the file explorer, or `CLAUDE_BW_TABS.BAT` to start the browser. The first time, claude_bw_tabs asks for a claude.ai sign-in; it remembers it after that.
+
+The two .bat files are launchers. Each one finds Python, checks that the parts from step 5 are installed, and starts its script with no console window. If something is missing, a window opens that says what to install, and stays open until a key is pressed. Keep each .bat file in the same folder as its .py file; the folder itself can be anywhere. To start a tool from the desktop, right-click its .bat file and choose **Send to** > **Desktop (create shortcut)** (on Windows 11, choose **Show more options** first).
+
+To start a tool from PowerShell instead:
 
 ```
 cd C:\bw-tools
 python cmdexplorer.py
 ```
 
-For the browser, use `python claude_bw_tabs.py` instead. The first time, claude_bw_tabs.py asks for a claude.ai sign-in; it remembers it after that.
+For the browser, use `python claude_bw_tabs.py` instead.
 
-To update later, repeat steps 1 and 2 and replace the two .py files. Settings are kept elsewhere (see Settings and data), so they are not lost.
+To update later, repeat steps 1 and 2 and replace the .py and .bat files. Settings are kept elsewhere (see Settings and data), so they are not lost.
 
 ## Requirements
 
@@ -53,6 +57,8 @@ pip install Pillow
 `tkinterdnd2` turns on dragging files out to other programs. `Pillow` lets the preview pane show image types other than PNG and GIF.
 
 ## Run
+
+Double-click `CMDEXPLORER.BAT` or `CLAUDE_BW_TABS.BAT`, or run from PowerShell:
 
 ```
 python cmdexplorer.py
